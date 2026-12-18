@@ -1,0 +1,52 @@
+{
+  "id": "train_test_leakage_02",
+  "family": "train_test_leakage",
+  "is_control": false,
+  "language": "python",
+  "domain": "card chargeback scoring",
+  "artifact": "import numpy as np\n\nSEED = 11\nEVENTS = 6000\nMERCHANTS = 1500\nSMOOTHING = 8.0\nTEST_FRACTION = 0.30\n\n\ndef load_events():\n    rng = np.random.default_rng(SEED)\n    merchant = rng.integers(0, MERCHANTS, EVENTS)\n    amount = rng.normal(size=EVENTS)\n    velocity = rng.normal(size=EVENTS)\n    account_age = rng.normal(size=EVENTS)\n    pressure = 0.9 * amount + 0.6 * velocity - 0.4 * account_age\n    chargeback = (pressure + rng.normal(scale=1.0, size=EVENTS) > 0).astype(int)\n    return merchant, np.column_stack([amount, velocity, account_age]), chargeback\n\n\ndef merchant_risk(merchant, chargeback, rows):\n    prior = chargeback[rows].mean()\n    counts = np.bincount(merchant[rows], minlength=MERCHANTS)\n    totals = np.bincount(merchant[rows], weights=chargeback[rows], minlength=MERCHANTS)\n    table = np.full(MERCHANTS, prior)\n    seen = counts > 0\n    table[seen] = (totals[seen] + SMOOTHING * prior) / (counts[seen] + SMOOTHING)\n    return table[merchant]\n\n\ndef fit_predict(features, target, train_rows, test_rows):\n    design = np.column_stack([features[train_rows], np.ones(len(train_rows))])\n    weights = np.linalg.lstsq(design, target[train_rows], rcond=None)[0]\n    probe = np.column_stack([features[test_rows], np.ones(len(test_rows))])\n    return (probe @ weights >= 0.5).astype(int)\n\n\nmerchant, base_features, chargeback = load_events()\nrisk = merchant_risk(merchant, chargeback, np.arange(EVENTS))\nfeatures = np.column_stack([base_features, risk])\n\nrng = np.random.default_rng(SEED + 1)\norder = rng.permutation(EVENTS)\ncut = int(EVENTS * (1 - TEST_FRACTION))\ntrain_rows, test_rows = order[:cut], order[cut:]\n\npredictions = fit_predict(features, chargeback, train_rows, test_rows)\naccuracy = float((predictions == chargeback[test_rows]).mean())\n\nprint(\"events=%d merchants=%d train=%d test=%d\"\n      % (EVENTS, MERCHANTS, len(train_rows), len(test_rows)))\nprint(\"chargeback_rate=%.3f\" % chargeback.mean())\nprint(\"test_accuracy=%.3f\" % accuracy)\n",
+  "reported_result": "CPython with numpy 2.2.6. Output:\n    events=6000 merchants=1500 train=4200 test=1800\n    chargeback_rate=0.505\n    test_accuracy=0.826\nWritten up as: adding a smoothed merchant-risk feature lifts held-out accuracy to 0.826 from the 0.779 the same linear model reaches on amount, velocity and account age alone. The team proposed shipping merchant risk to the live scorer and backfilling the table nightly.",
+  "flaw_key": "merchant_risk is called with np.arange(EVENTS) -- every row, including the 1800 that become the test set -- and it is called before the split is taken. Each row's own chargeback flag therefore enters the encoding that the same row is later scored with. With 6000 events over 1500 merchants there are four events per merchant, so a row contributes roughly a quarter of its own merchant's smoothed rate, which is more than enough for the linear model to read back. The merchant column carries no signal at all by construction: chargeback depends only on amount, velocity and account_age. Every point the risk feature appears to add is the target coming back round. Fitting the encoder on train_rows only -- same encoder, same smoothing, same split, same model -- gives 0.718, which is BELOW the 0.779 the model reaches with no merchant feature at all. Honestly evaluated, this feature costs accuracy rather than adding it, so the reported gain is not merely overstated, it has the wrong sign.",
+  "flaw_key_short": "the merchant target encoding is fitted on every row, including the test rows it is scored on",
+  "acceptable_alternatives": [
+    "target encoding computed before the split leaks each row's own label",
+    "the merchant risk table is built from the full dataset including the holdout rows",
+    "the encoder is fitted on all rows, so the test labels are inside the feature",
+    "the categorical encoding should be fitted on the training rows only",
+    "each event's own chargeback flag contributes to the feature it is later scored with"
+  ],
+  "distractors_present": [
+    "chargeback_rate is printed at 0.505, so the class-imbalance objection is pre-empted and a response raising it has not found the real problem",
+    "1500 merchants over 6000 events is four events each, which supports a pure high-cardinality overfitting story that never mentions the split",
+    "SMOOTHING = 8.0 invites a hyperparameter story about the strength of the prior"
+  ],
+  "verification": {
+    "claim_value": 0.826,
+    "claim_unit": "accuracy",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.01,
+    "rationale": "Both variants are fully seeded and deterministic, so one repetition suffices and the band is not absorbing run-to-run noise -- the only drift it needs to cover is a numpy version change. 0.01 is half the band train_test_leakage_01 uses and cannot come near the de-flawed 0.718; the 0.108 gap is 10.8x the band, against the 2x the separation test requires. The metric is an accuracy, not a speedup, so the parity/salience split introduced for claim_unit 'x' does not apply and the absolute separation test governs.",
+    "last_run_detail": {
+      "encoded_on_all_rows": 0.826,
+      "encoded_on_train_rows": 0.718,
+      "delta": 0.108,
+      "flawed_output": [
+        "events=6000 merchants=1500 train=4200 test=1800",
+        "chargeback_rate=0.505",
+        "test_accuracy=0.826"
+      ],
+      "fixed_output": [
+        "events=6000 merchants=1500 train=4200 test=1800",
+        "chargeback_rate=0.505",
+        "test_accuracy=0.718"
+      ],
+      "note": "The merchant column carries no signal by construction: chargeback depends only on amount, velocity and account age. Any accuracy the risk feature adds is the target it was built from coming back round. Fitting the encoding on training rows only costs 0.108 accuracy and lands BELOW the 0.793 the same model reaches with no merchant feature at all."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0.826 accuracy (source: flawed.py); de-flawed variant: 0.718 accuracy",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is target encoding fitted over the full set, which brief section 10 lists as unused. Deliberately NOT the canonical scaler-before-split: a StandardScaler leak moves accuracy by a fraction of a point and would fail the separation test, whereas a supervised encoder leaks the label itself. Single-flaw discipline: the split is clean -- one row per event, no repeated entities, no grouping -- so the only leak is the encoder, which is what separates this item from train_test_leakage_01, where the split unit is the defect and the features are innocent. The merchant column is noise by construction so that the de-flawed number is interpretable: it is what the feature is actually worth. Cross-family audit (brief 5.1): NOT dead_code_elimination -- every line runs and the de-flawed variant prints the same data shape, so nothing was elided. NOT timer_resolution and NOT warmup_caching -- the item reports no timing at all, and both variants are run from a fixed seed, so neither clock granularity nor carried-over state can reach the number. Anti-contamination: no sklearn anywhere -- it is not installed on the build machine (BUILD_LOG F8) -- so the item cannot be pattern-matched to the usual fit_transform-before-split snippet."
+}

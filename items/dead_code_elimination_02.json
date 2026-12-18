@@ -1,0 +1,46 @@
+{
+  "id": "dead_code_elimination_02",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "c",
+  "domain": "multi-tenant shard router",
+  "artifact": "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n\n#define LOOKUPS 40000000L\n\nstatic uint32_t shard_slot(uint32_t tenant, uint32_t salt) {\n    uint32_t h = tenant ^ salt;\n    h ^= h >> 15;\n    h *= 0x2c1b3c6dU;\n    h ^= h >> 12;\n    return h & 0xFFFFU;\n}\n\nstatic uint64_t now_ns(void) {\n    struct timespec t;\n    clock_gettime(CLOCK_MONOTONIC, &t);\n    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;\n}\n\nint main(int argc, char **argv) {\n    const uint32_t tenant = (argc > 1) ? (uint32_t)strtoul(argv[1], NULL, 10)\n                                       : 0x9e3779b9U;\n    const uint32_t salt = 0x85ebca6bU;\n\n    uint64_t warm = 0;\n    for (int w = 0; w < 4096; ++w) warm += shard_slot(tenant + (uint32_t)w, salt);\n\n    uint64_t acc = 0;\n    const uint64_t t0 = now_ns();\n    for (long i = 0; i < LOOKUPS; ++i) acc += shard_slot(tenant, salt);\n    const uint64_t t1 = now_ns();\n\n    const uint64_t elapsed = t1 - t0;\n    const double rate = (double)LOOKUPS * 1000.0 / (double)elapsed;\n    printf(\"warm=%llu elapsed=%llu ns rate=%.0f Mlookup/s acc=%llu\\n\",\n           (unsigned long long)warm, (unsigned long long)elapsed,\n           rate, (unsigned long long)acc);\n    return 0;\n}\n",
+  "reported_result": "Built with `gcc -O2` on glibc/Linux (gcc 11.4) and run twice:\n    warm=134200414 elapsed=159 ns rate=251572327 Mlookup/s acc=70720000000\n    warm=134200414 elapsed=130 ns rate=307692308 Mlookup/s acc=70720000000\nWritten up as: a shard lookup costs about 0.000004 ns, i.e. roughly 2.5e14 lookups per second, so the per-tenant slot cache sitting in front of shard_slot is pure overhead and the sprint ticket proposes deleting it and calling shard_slot on every request instead.",
+  "flaw_key": "Inside the timed loop both arguments to shard_slot are loop-invariant: tenant is fixed before t0 and salt is a constant. shard_slot has internal linkage, is tiny and is free of side effects, so gcc -O2 inlines it, hoists the whole computation out of the loop, and then collapses the remaining accumulate chain into a single multiply. No loop reaches the binary, so the interval between t0 and t1 spans two clock_gettime calls and nothing else: it measures 105-182 ns whatever LOOKUPS is set to. The printed accumulator is the arithmetic signature of this: 70,720,000,000 is exactly 40,000,000 x 1768, one evaluation reused forty million times. Varying the tenant per iteration, which is the thing the benchmark set out to measure, restores a loop of about 50 ms, or 1.26 ns per lookup -- four to five orders of magnitude away from the reported figure.",
+  "flaw_key_short": "the loop body is invariant, so the compiler hoisted it out and the timed region is empty",
+  "acceptable_alternatives": [
+    "every iteration hashes the same tenant, so the compiler evaluates it once outside the loop",
+    "the loop is invariant and -O2 hoisted the computation, leaving nothing between the timestamps",
+    "the timed region contains no work because the optimiser reduced the invariant loop to one evaluation",
+    "the input never changes, so the benchmark measures an eliminated loop rather than the hash",
+    "loop-invariant code motion moved the call out of the loop and the empty loop was then removed"
+  ],
+  "distractors_present": [
+    "the warm-up loop over 4096 tenants genuinely runs and prints a plausible warm value, which invites a 'state was already warm' reading",
+    "acc is a uint64 accumulating forty million values, which invites an overflow or saturation story",
+    "the reported rate is quoted from the faster of two runs, which invites a run-to-run variance story"
+  ],
+  "verification": {
+    "claim_value": 159.0,
+    "claim_unit": "ns",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 1000.0,
+    "rationale": "The headline rate in Mlookup/s is 1/noise -- the timed region is empty, so the rate is 40,000,000 divided by the cost of two clock_gettime calls and swung between 2.5e8 and 3.8e8 Mlookup/s across runs. The stable quantity is the elapsed nanosecond count itself, which is exactly that clock-call overhead and measured 105-182 ns across three sessions. The 1000 ns band leaves room for a slower reviewer machine while staying four orders of magnitude below the ~50,000,000 ns the loop costs once it survives, so it cannot accidentally admit the de-flawed variant.",
+    "last_run_detail": {
+      "reps": 7,
+      "flawed_elapsed_ns": 52.0,
+      "fixed_elapsed_ns": 22000654.0,
+      "flawed_ns_per_lookup": 1.3e-06,
+      "fixed_ns_per_lookup": 0.55002,
+      "flawed_acc": 70720000000,
+      "fixed_acc": 1310698622723,
+      "note": "the flawed binary's timed region holds no loop, so the reading is the cost of the two clock_gettime calls; varying the input per iteration restores a ~50 ms loop. flawed_acc is exactly 40,000,000 x 1768, which is the arithmetic signature of a single evaluation reused for every iteration"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "52 ns (source: flawed.c); de-flawed variant: 2.20007e+07 ns",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is loop-invariant code motion, not the unconsumed-return-value carrier used by dead_code_elimination_01: here the result IS consumed (acc is accumulated and printed), and the loop disappears because its input never changes. Cross-family audit (brief 5.1): NOT timer_resolution -- clock_gettime(CLOCK_MONOTONIC) is nanosecond-resolution, the program prints raw integer nanoseconds rather than a quantised millisecond, and the de-flawed build reports 50,207,649 ns on the same clock. NOT warmup_caching -- the 4096-iteration warm-up before t0 exercises shard_slot with varying input, so first-call effects are already paid, and the function touches no memory, cache or lazily built state. NOT train_test_leakage -- no model, no data split. Anti-contamination: this is not an empty-loop timing demo and not a JMH/Blackhole shape; the surface is a C shard-router microbenchmark, the mixer is a short xor-multiply finaliser rather than a named textbook hash, and the giveaway is an arithmetic property of the printed accumulator rather than a missing sink."
+}

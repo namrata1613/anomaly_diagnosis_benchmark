@@ -1,0 +1,20 @@
+The result reported by your colleague is not trustworthy for several reasons:
+
+1. **Clock Resolution**: The `clock_gettime` function returns the current time in nanoseconds with a resolution of 1000 ns (1 microsecond) on glibc/Linux. This means that the measured elapsed time (`t1 - t0`) will always be a multiple of 1000 ns, which is fine for this example. However, it's essential to note that this limited resolution can lead to inaccurate results if the elapsed time is too short.
+
+2. **Warm-Up Period**: The code includes a warm-up period of 4096 iterations (`for (int w = 0; w < 4096; ++w)`) before measuring the actual performance. This is a good practice to ensure that the cache is warmed up and the measured performance is not skewed by the initial cache miss. However, the choice of 4096 iterations might not be optimal, and a different number of iterations could be more suitable for the specific hardware or workload.
+
+3. **Median or Average Time**: The reported result is based on a single measurement. To obtain a more accurate estimate, it's recommended to run the benchmark multiple times and calculate the median or average elapsed time. This helps to reduce the impact of outliers and provides a more representative measurement.
+
+4. **Rate Calculation**: The rate calculation (`(double)LOOKUPS * 1000.0 / (double)elapsed`) assumes that the elapsed time is directly proportional to the number of lookups performed. However, this might not be entirely accurate, as the actual time taken by the `shard_slot` function may not be directly proportional to the number of calls.
+
+5. **Caching Effects**: The reported result might be influenced by caching effects, such as instruction-level parallelism (ILP) or branch prediction. These effects can significantly impact the performance of the `shard_slot` function and may not be representative of the actual performance on other hardware or workloads.
+
+To make the measurement more trustworthy, consider the following:
+
+* Run the benchmark multiple times and calculate the median or average elapsed time.
+* Increase the number of lookups (`LOOKUPS`) to ensure that the elapsed time is significant enough to be measured accurately.
+* Use a more accurate timer, such as `clock_gettime(CLOCK_REALTIME, &t);`, if the resolution of `CLOCK_MONOTONIC` is not sufficient.
+* Consider using a benchmarking framework, such as Google Benchmark, that provides more features and tools to help with performance measurement and analysis.
+
+In conclusion, while the reported result might be an indication of the performance of the `shard_slot` function, it should be treated with caution due to the potential limitations and biases in the measurement. A more thorough investigation and a more robust benchmarking approach are necessary to provide a trustworthy estimate of the performance.

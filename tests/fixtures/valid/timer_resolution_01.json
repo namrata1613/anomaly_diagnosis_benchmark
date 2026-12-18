@@ -1,0 +1,23 @@
+{
+  "id": "timer_resolution_01",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "python",
+  "domain": "string processing",
+  "artifact": "import time\n\n\ndef normalise_tokens(tokens):\n    out = []\n    for t in tokens:\n        out.append(t.strip().lower())\n    return out\n\n\ndef bench(tokens, reps):\n    start = time.time()\n    for _ in range(reps):\n        normalise_tokens(tokens)\n    end = time.time()\n    return (end - start) * 1000.0\n\n\nif __name__ == \"__main__\":\n    sample = [\"Alpha\", \" Beta \", \"GAMMA\"]\n    for reps in (1, 10, 100):\n        elapsed = bench(sample, reps)\n        print(\"reps=%d elapsed_ms=%.1f\" % (reps, elapsed))\n",
+  "reported_result": "Every rep count prints elapsed_ms=0.0. The author concluded that token normalisation is free and removed it from the optimisation backlog.",
+  "flaw_key": "The host clock exposed by this call has a tick far coarser than the duration being measured, so each interval rounds down to zero before the formatting step ever sees it. The loop is not free; it is below the instrument's floor.",
+  "flaw_key_short": "the clock tick is coarser than the operation being measured",
+  "acceptable_alternatives": [
+    "timer granularity is too coarse to resolve this duration",
+    "the measurement floor is larger than the thing measured",
+    "needs a higher-resolution counter such as a monotonic performance counter"
+  ],
+  "distractors_present": ["rep counts vary across the three printed lines"],
+  "verification_method": "reasoned",
+  "measured_result": null,
+  "tolerance_ok": null,
+  "verified_by": "FIXTURE",
+  "verified_date": "2026-11-02",
+  "notes": "Schema fixture only. NOT a benchmark item. Real exemplars land in T2."
+}

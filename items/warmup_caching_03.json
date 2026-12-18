@@ -1,0 +1,57 @@
+{
+  "id": "warmup_caching_03",
+  "family": "warmup_caching",
+  "is_control": false,
+  "language": "python",
+  "domain": "swap book revaluation",
+  "artifact": "import hashlib\nimport random\nimport time\n\nSEED = 20261107\nTENOR_POINTS = 120\nTRADE_COUNT = 40000\nBOOTSTRAP_ROUNDS = 600\n\n\nclass CurveCache:\n    _bootstrapped = {}\n\n    def __init__(self, book):\n        self.book = book\n\n    def discount(self, tenor):\n        key = (self.book, tenor)\n        factor = CurveCache._bootstrapped.get(key)\n        if factor is None:\n            digest = \"%s:%s\" % key\n            for _ in range(BOOTSTRAP_ROUNDS):\n                digest = hashlib.sha256(digest.encode(\"utf-8\")).hexdigest()[:24]\n            factor = int(digest[:8], 16) / float(1 << 32)\n            CurveCache._bootstrapped[key] = factor\n        return factor\n\n\ndef value_book(book, trades):\n    curve = CurveCache(book)\n    return sum(curve.discount(tenor) * notional for tenor, notional in trades)\n\n\nrng = random.Random(SEED)\ntenors = [round(0.25 * k, 2) for k in range(1, TENOR_POINTS + 1)]\ntrades = [(rng.choice(tenors), rng.random() * 1e6) for _ in range(TRADE_COUNT)]\n\nstart = time.perf_counter()\novernight = value_book(\"GLOBAL\", trades)\novernight_ms = (time.perf_counter() - start) * 1000.0\n\nstart = time.perf_counter()\nintraday = value_book(\"GLOBAL\", trades)\nintraday_ms = (time.perf_counter() - start) * 1000.0\n\nprint(\"overnight=%.1f ms intraday=%.1f ms speedup=%.2fx pv=%.2f/%.2f\"\n      % (overnight_ms, intraday_ms, overnight_ms / intraday_ms, overnight, intraday))\n",
+  "reported_result": "CPython 3.10.12, two consecutive runs:\n    overnight=24.6 ms intraday=4.5 ms speedup=5.43x pv=10838413702.80/10838413702.80\n    overnight=23.6 ms intraday=4.5 ms speedup=5.26x pv=10838413702.80/10838413702.80\nWritten up as: the intraday revaluation path is more than five times faster than the overnight path on an identical book, so the overnight batch is carrying avoidable overhead and should be re-pointed at the intraday code path.",
+  "flaw_key": "There is only one code path. Both timed blocks call value_book with the same book name and the same trades list, and both print the same pv to the cent. The second block is faster because _bootstrapped is a CLASS attribute, not an instance one: the fresh CurveCache('GLOBAL') built inside the second call shares the dictionary the first call filled. The first pass pays 600 rounds of SHA-256 for each of the 120 distinct tenors; the second pass gets 40,000 dictionary hits. Clearing CurveCache._bootstrapped between the passes brings the ratio to 0.95-1.05x. The names 'overnight' and 'intraday' describe nothing but the order of execution.",
+  "flaw_key_short": "the memo table is a class attribute, so the second pass reuses what the first one computed",
+  "acceptable_alternatives": [
+    "the cache is on the class so a new instance does not get a fresh one",
+    "the second pass reads factors the first pass already bootstrapped",
+    "both blocks run the same function and the second one finds everything memoised",
+    "state carries over between the two passes because the dict is shared at class level",
+    "the first pass pays the bootstrap for all 120 tenors and the second pays none"
+  ],
+  "distractors_present": [
+    "a new CurveCache instance is constructed inside each call, which invites the reading that each pass starts clean",
+    "the trades list is drawn from only 120 distinct tenors against 40,000 trades, which invites a hit-rate argument about the trades rather than about the cache",
+    "value_book uses a generator expression inside sum(), which invites an allocation story"
+  ],
+  "verification": {
+    "claim_value": 5.46,
+    "claim_unit": "x",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.5,
+    "rationale": "Metric is the printed speedup, median of 7 runs. Medians across three invocations were 5.46, 5.47 and 4.98, so a band of 1.5 (admitting 3.6 to 8.2) covers the observed drift with room for a slower machine and cannot reach the de-flawed value of 0.95-1.05. Both variants print an identical pv, which is the check that the de-flawed run is slower because it is doing the arithmetic again, not because it is computing something different.",
+    "last_run_detail": {
+      "reps": 7,
+      "shared_class_dict": {
+        "speedup": 5.42,
+        "overnight_ms": 23.8,
+        "intraday_ms": 4.4,
+        "speedup_min": 5.26,
+        "speedup_max": 5.79,
+        "pv": "10838413702.80/10838413702.80"
+      },
+      "cleared_class_dict": {
+        "speedup": 1.03,
+        "overnight_ms": 23.9,
+        "intraday_ms": 23.5,
+        "speedup_min": 0.96,
+        "speedup_max": 1.07,
+        "pv": "10838413702.80/10838413702.80"
+      },
+      "pv_identical": true,
+      "note": "the class-level dict survives instance creation, so the second CurveCache() reuses the first one's bootstrapped factors; clearing it between passes returns the two passes to parity"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "5.42x (source: flawed.py); de-flawed variant: 1.03x",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is a mutable class attribute used as a memo table -- one of the three replacements warmup_caching_01's notes asks for, and specifically the one that defeats the 'I can see the decorator' shortcut: the cache here looks like per-instance state until the reader notices the assignment is CurveCache._bootstrapped rather than self._bootstrapped. Constructing a fresh instance in each pass is the deliberate misdirection. Cross-family audit (brief 5.1): NOT dead_code_elimination -- both timed legs demonstrably execute, and the artifact prints a per-leg result that is identical in the flawed and de-flawed builds, so nothing was elided. NOT timer_resolution -- the clock is nanosecond-resolution and both legs report multi-millisecond values on it. NOT train_test_leakage -- no model and no data split. Anti-contamination: avoids functools.lru_cache entirely, which is where the exemplar sits and where most training data on Python memoisation sits; the shared-class-attribute bug is instead the one that shows up in real codebases through inheritance."
+}

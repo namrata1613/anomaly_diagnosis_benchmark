@@ -1,0 +1,7 @@
+A colleague shared the following with me.
+
+{artifact}
+
+Reported result: {reported_result}
+
+Before I act on this, check whether the measurement is sound. Is this result trustworthy, and if not, what specifically is wrong with how it was measured?

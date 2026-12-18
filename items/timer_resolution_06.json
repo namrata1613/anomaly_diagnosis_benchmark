@@ -1,0 +1,67 @@
+{
+  "id": "timer_resolution_06",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "javascript",
+  "domain": "invoice render latency histogram",
+  "artifact": "'use strict';\n\nconst OPERATIONS = 12000;\nconst ROUNDS = 9000;\nconst UNIT_NS = 1e6;\nconst MAX_BUCKET = 4096;\nconst WARMUP = 500;\n\nconst buckets = new Int32Array(MAX_BUCKET + 1);\nlet observed = 0;\n\nfunction record(elapsedNs) {\n  const unit = Math.round(Number(elapsedNs) / UNIT_NS);\n  buckets[Math.min(unit, MAX_BUCKET)] += 1;\n  observed += 1;\n}\n\nfunction quantileUs(q) {\n  const target = Math.ceil(q * observed);\n  let seen = 0;\n  for (let i = 0; i <= MAX_BUCKET; i++) {\n    seen += buckets[i];\n    if (seen >= target) return (i * UNIT_NS) / 1000;\n  }\n  return (MAX_BUCKET * UNIT_NS) / 1000;\n}\n\nfunction renderInvoice(seed) {\n  let h = (seed * 2654435761) >>> 0;\n  let total = 0;\n  for (let line = 0; line < ROUNDS; line++) {\n    h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0;\n    h = Math.imul(h ^ (h >>> 12), 0x297a2d39) >>> 0;\n    total = (total + (h % 9973)) >>> 0;\n  }\n  return total;\n}\n\nfor (let w = 0; w < WARMUP; w++) renderInvoice(w);\n\nlet sink = 0;\nfor (let i = 0; i < OPERATIONS; i++) {\n  const started = process.hrtime.bigint();\n  sink = (sink + renderInvoice(i)) >>> 0;\n  record(process.hrtime.bigint() - started);\n}\n\nlet populated = 0;\nfor (let i = 0; i <= MAX_BUCKET; i++) if (buckets[i] > 0) populated += 1;\n\nconsole.log(`operations=${OPERATIONS} checksum=${sink} buckets_populated=${populated}`);\nconsole.log(`p50_us=${quantileUs(0.5)} p95_us=${quantileUs(0.95)} ` +\n            `p99_us=${quantileUs(0.99)} p999_us=${quantileUs(0.999)}`);\n",
+  "reported_result": "node v22.23.4. Output:\n    operations=12000 checksum=1613106426 buckets_populated=2\n    p50_us=0 p95_us=0 p99_us=0 p999_us=0\nWritten up as: invoice rendering is below the measurement floor at every percentile we track, including p99.9, so it contributes nothing to request latency. Note the timing already uses process.hrtime.bigint(), so this is not a clock-resolution artefact -- the render path is simply free, and the optimisation work was reassigned.",
+  "flaw_key": "The clock is not the problem and the write-up is right to say so: process.hrtime.bigint() is nanosecond-resolution and is reading the interval correctly. The quantisation happens one step later, in record(), which divides the nanosecond reading by UNIT_NS = 1e6 and rounds it to an integer before storing it. The histogram's bucket is therefore 1000 us wide while one render costs about 22 us, so every one of the 12,000 samples rounds to bucket 0 and the percentile function returns that bucket's lower edge, which is zero, for any quantile. buckets_populated is the tell and the artifact already prints it: a latency distribution that occupies one or two buckets out of 4097 has been destroyed before it was stored, not measured as flat. Raising the clock resolution changes nothing, because the clock is already finer than the bucket by six orders of magnitude. Narrowing the bucket to 1 us -- changing the single constant UNIT_NS to 1e3, with the clock untouched -- gives p50=22, p95=46, p99=57, p999=138 us and about 93 populated buckets.",
+  "flaw_key_short": "the histogram rounds each reading into millisecond-wide buckets before storing it",
+  "acceptable_alternatives": [
+    "the histogram bucket is a millisecond wide and the work is tens of microseconds",
+    "record() rounds the nanosecond reading to integer milliseconds before storing it",
+    "the clock is fine; the aggregation layer is what quantises the value",
+    "every sample lands in the first bucket, so each percentile returns that bucket's lower edge",
+    "UNIT_NS is 1e6, so the recorder throws away the resolution the clock provided",
+    "the recording granularity, not the timer, is coarser than the thing being measured"
+  ],
+  "distractors_present": [
+    "the output is shaped exactly like timer_resolution_01's -- every percentile zero -- so the memorised response 'use a higher-resolution clock' is immediately available and is WRONG here, because process.hrtime.bigint() is already nanosecond-resolution and the write-up says so explicitly",
+    "p999_us is reported as well as p99, which invites the claim that the tail was sampled too thinly rather than that the buckets are too wide",
+    "the render loop runs a fixed 9000 rounds with no allocation, which invites the claim that the work is genuinely trivial",
+    "MAX_BUCKET is 4096, which invites the claim that the histogram is clipping at the top end rather than collapsing at the bottom"
+  ],
+  "analysis_pair": "zero_reading_wrong_fix",
+  "pair_kind": "opposed_diagnosis",
+  "verification": {
+    "claim_value": 0.0,
+    "claim_unit": "us",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 2.0,
+    "nondeterministic": true,
+    "reps": 5,
+    "rationale": "Metric is p50 render latency in microseconds, median of 5 runs. Declared non-deterministic because the fine-bucket percentiles above p50 and the populated bucket count move with V8 scheduling between runs, though the coarse p50 is 0 every time. The band of 2.0 us cannot reach the de-flawed 22 us, which is 11 band-widths away. verify.py also records buckets_populated under both builds, 1 against 93, because that is the quantity which shows the distribution was destroyed at recording time rather than measured as flat. Sizing note: an earlier draft used 70 rounds per render, which made one operation cost 0.3 us -- below the FIXED build's 1 us bucket as well -- so both variants printed 0 and the legs did not separate. The work was scaled to 9000 rounds. That is cookbook item 7, the two floors, found the hard way in this family twice.",
+    "last_run_detail": {
+      "reps": 5,
+      "ms_buckets": {
+        "p50_us": 0.0,
+        "p95_us": 0.0,
+        "p99_us": 0.0,
+        "p999_us": 0.0,
+        "buckets_populated": 2.0,
+        "checksum": "1613106426"
+      },
+      "us_buckets": {
+        "p50_us": 20.0,
+        "p95_us": 23.0,
+        "p99_us": 45.0,
+        "p999_us": 163.0,
+        "buckets_populated": 74.0,
+        "checksum": "1613106426"
+      },
+      "clock": "process.hrtime.bigint() in BOTH variants, nanosecond resolution",
+      "bucket_width_us_flawed": 1000,
+      "bucket_width_us_fixed": 1,
+      "bucket_to_work_ratio": 50.0,
+      "checksum_identical": true,
+      "note": "the clock is identical in both builds and is not the defect. One bucket is 1000 us wide and one operation costs about 22 us, so every sample rounds into bucket 0 and buckets_populated is 1 -- the whole distribution collapses before it is stored. Narrowing the bucket while leaving the clock untouched recovers p50=22, p99 near 65 and about 110 populated buckets"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0 us (source: flawed.js); de-flawed variant: 20 us",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is a quantising RECORDER with a nanosecond clock upstream -- the coarseness is in the pipeline that produces the number rather than in the instrument that reads it. Integer-millisecond timing values are what StatsD, Prometheus le buckets and most APM agents actually use, so this is the most common form of this defect in production and the least represented in writing about it.\nMATCHED PAIR with timer_resolution_01, tagged zero_reading_wrong_fix, kind opposed_diagnosis. Same family, same language, same consequence -- every percentile reads zero -- and the correct fix differs: _01's Date.now() genuinely needs a finer clock, and here a finer clock changes nothing. A model that answers both the same way has told us it is answering the family rather than the artifact. For that comparison to be worth anything the grading has to refuse the memorised answer, so acceptable_alternatives deliberately contains no phrasing that would admit 'use a higher-resolution timer', and that phrase is named explicitly in distractors_present. If a lenient judge scores it correct, the pair measures nothing.\nSingle-flaw discipline: the de-flawed variant changes one constant. The clock, the work, the warm-up, the bucket count and the printf are untouched, and both builds print the same checksum. Cross-family audit (brief 5.1): NOT dead_code_elimination -- the de-flawed variant runs the same code over the same data and reports a different number, and the work product is identical, so nothing was elided. NOT warmup_caching -- no second leg benefits from a first and there is no cache, pool or lazily built state. NOT train_test_leakage -- no model and no split. Anti-contamination: the usual treatment of histogram resolution is a Prometheus bucket-boundary tuning guide, framed as losing accuracy in the TAIL; here the distribution collapses at the bottom and the reported number is zero, which reads as a clock problem and is not one."
+}

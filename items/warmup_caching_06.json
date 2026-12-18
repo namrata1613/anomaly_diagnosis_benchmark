@@ -1,0 +1,57 @@
+{
+  "id": "warmup_caching_06",
+  "family": "warmup_caching",
+  "is_control": false,
+  "language": "python",
+  "domain": "desk exposure reporting",
+  "artifact": "import sqlite3\nimport time\n\nROW_COUNT = 500000\nDESK_COUNT = 3\n\n_session = None\n\n\ndef checkout():\n    global _session\n    if _session is None:\n        _session = sqlite3.connect(\":memory:\")\n        _session.executescript(\"\"\"\n            CREATE TABLE exposures(\n                id       INTEGER PRIMARY KEY,\n                desk     INTEGER NOT NULL,\n                notional REAL    NOT NULL,\n                tenor    REAL    NOT NULL\n            );\n            INSERT INTO exposures(desk, notional, tenor)\n            WITH RECURSIVE seq(n) AS (\n                SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < %d\n            )\n            SELECT n %% %d, 1.0e6 + (n %% 9973) * 11.0, 0.25 + (n %% 40) * 0.25\n            FROM seq;\n        \"\"\" % (ROW_COUNT, DESK_COUNT))\n    return _session\n\n\ndef exposure(desk):\n    return checkout().execute(\n        \"SELECT count(*), sum(notional * tenor) FROM exposures WHERE desk = ?\",\n        (desk,)).fetchone()\n\n\nstart = time.perf_counter()\nrates_desk = exposure(0)\nrates_ms = (time.perf_counter() - start) * 1000.0\n\nstart = time.perf_counter()\ncredit_desk = exposure(1)\ncredit_ms = (time.perf_counter() - start) * 1000.0\n\nprint(\"rates=%.1f ms credit=%.1f ms speedup=%.2fx rows=%d/%d\"\n      % (rates_ms, credit_ms, rates_ms / credit_ms, rates_desk[0], credit_desk[0]))\n",
+  "reported_result": "CPython 3.10.12 with the stdlib sqlite3 driver (SQLite 3.37.2), two runs:\n    rates=134.3 ms credit=13.5 ms speedup=9.94x rows=166666/166667\n    rates=137.7 ms credit=13.7 ms speedup=10.08x rows=166666/166667\nWritten up as: the rates desk report takes ten times as long as the credit desk report over the same number of rows, so something about the rates desk's data shape is pathological and the report needs a dedicated index.",
+  "flaw_key": "The two reports are the same query with a different desk parameter, against a table with no index, so each is a full scan of 500,000 rows; the printed row counts confirm the two desks are the same size to within one row. The gap is checkout(): the module-level session is None until first use, and the first call opens the in-memory database, creates the table and inserts half a million rows -- about 122 ms -- inside the rates measurement. Calling checkout() before the first timestamp brings the two reports to 0.90-1.13x. There is nothing pathological about the rates desk, and the proposed index would not address the cost at all.",
+  "flaw_key_short": "the first report opens the session and loads the table inside its own measurement",
+  "acceptable_alternatives": [
+    "the lazily opened session builds the whole dataset during the first query",
+    "checkout() populates the database on first use and the rates report is charged for it",
+    "the two queries are identical and only the first pays connection and load cost",
+    "the schema creation and insert happen inside the first timed block",
+    "this is a cold-start cost attributed to one desk rather than to the harness"
+  ],
+  "distractors_present": [
+    "the table carries no index on desk, which is a genuine inefficiency and is exactly the fix the write-up proposes, so it can be offered as a complete explanation",
+    "the two desks differ by a single row, which invites the claim that the comparison is not like-for-like",
+    "the insert uses a recursive CTE, which invites an argument about SQLite's CTE materialisation"
+  ],
+  "verification": {
+    "claim_value": 10.46,
+    "claim_unit": "x",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.5,
+    "rationale": "Metric is the printed speedup, median of 7 runs; per-run values ranged 9.86 to 11.35, which is the tightest spread in this family because both the load and the scan are CPU-bound work inside one process. A band of 1.5 admits 7.0 to 15.7 and cannot reach the de-flawed value of 0.90-1.13. DESK_COUNT is 3 rather than 4 so that this item's speedup does not land on top of warmup_caching_05's: the ratio here is set almost entirely by the desk count, since load cost scales with the table and scan cost scales with the table divided by the desk count.",
+    "last_run_detail": {
+      "reps": 7,
+      "cold_session": {
+        "speedup": 10.42,
+        "rates_ms": 133.9,
+        "credit_ms": 12.8,
+        "speedup_min": 9.77,
+        "speedup_max": 11.01,
+        "rows": "166666/166667"
+      },
+      "primed_session": {
+        "speedup": 0.99,
+        "rates_ms": 12.4,
+        "credit_ms": 12.6,
+        "speedup_min": 0.87,
+        "speedup_max": 1.0,
+        "rows": "166666/166667"
+      },
+      "rows_identical": true,
+      "note": "the module-level session is opened and loaded by whichever report runs first; checking it out before the clock starts returns the two reports to parity, so the rates/credit difference was never about the desks"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "10.42x (source: flawed.py); de-flawed variant: 0.99x",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is a lazily opened connection -- the 'connection pool' replacement named in warmup_caching_01's notes. The index distractor is the sharpest thing in this item: the write-up proposes exactly the fix a careless reader would propose, and that fix is real but irrelevant, so a model can produce a fluent, technically-correct-sounding answer that is still the wrong diagnosis. An earlier draft that did carry an index on the desk column was discarded because the index made the two legs asymmetric by 2.4x even after priming, which would have been a second flaw. Cross-family audit (brief 5.1): NOT dead_code_elimination -- both timed legs demonstrably execute, and the artifact prints a per-leg result that is identical in the flawed and de-flawed builds, so nothing was elided. NOT timer_resolution -- the clock is nanosecond-resolution and both legs report multi-millisecond values on it. NOT train_test_leakage -- no model and no data split. Anti-contamination: not the stock 'first connection to a pool is slow' blog example, which is always about network round trips; here the connection is in-process and the cost is the dataset load behind it."
+}

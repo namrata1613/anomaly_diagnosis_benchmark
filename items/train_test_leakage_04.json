@@ -1,0 +1,57 @@
+{
+  "id": "train_test_leakage_04",
+  "family": "train_test_leakage",
+  "is_control": false,
+  "language": "python",
+  "domain": "cluster capacity forecasting",
+  "artifact": "import numpy as np\n\nSEED = 21\nINTERVALS = 3000\nNEIGHBOURS = 5\nDRIFT_SCALE = 0.12\nNOISE_SCALE = 0.25\nTEST_FRACTION = 0.30\n\n\ndef load_series():\n    rng = np.random.default_rng(SEED)\n    clock = np.arange(INTERVALS)\n    baseline = np.cumsum(rng.normal(scale=DRIFT_SCALE, size=INTERVALS))\n    throughput = baseline + rng.normal(scale=NOISE_SCALE, size=INTERVALS)\n    features = np.column_stack([\n        clock / INTERVALS,\n        (clock % 7) / 7.0,\n        rng.normal(size=INTERVALS) * 0.1,\n    ])\n    return features, throughput, rng\n\n\ndef split(interval_count, rng):\n    order = rng.permutation(interval_count)\n    cut = int(interval_count * (1 - TEST_FRACTION))\n    return order[:cut], order[cut:]\n\n\ndef neighbour_forecast(features, throughput, train_rows, test_rows):\n    forecast = np.empty(len(test_rows))\n    for i, row in enumerate(test_rows):\n        distance = ((features[train_rows] - features[row]) ** 2).sum(axis=1)\n        nearest = np.argpartition(distance, NEIGHBOURS)[:NEIGHBOURS]\n        forecast[i] = throughput[train_rows][nearest].mean()\n    return forecast\n\n\nfeatures, throughput, rng = load_series()\ntrain_rows, test_rows = split(INTERVALS, rng)\nforecast = neighbour_forecast(features, throughput, train_rows, test_rows)\n\nresidual = ((throughput[test_rows] - forecast) ** 2).sum()\ntotal = ((throughput[test_rows] - throughput[test_rows].mean()) ** 2).sum()\nr_squared = float(1 - residual / total)\n\nprint(\"intervals=%d train=%d test=%d\" % (INTERVALS, len(train_rows), len(test_rows)))\nprint(\"throughput_mean=%.3f\" % throughput.mean())\nprint(\"holdout_r2=%.4f\" % r_squared)\n",
+  "reported_result": "CPython with numpy 2.2.6. Output:\n    intervals=3000 train=2100 test=900\n    throughput_mean=5.756\n    holdout_r2=0.9772\nWritten up as: the nearest-neighbour forecaster explains 97.7 percent of held-out variance in cluster throughput, so capacity planning can move off the queueing model and onto this, and the on-call runbook can quote it for next-week projections.",
+  "flaw_key": "split() permutes the interval index, so training intervals are drawn uniformly from the whole series and test intervals sit scattered between them. throughput is a random walk plus noise: consecutive intervals differ by about one step of drift, which is small. The first feature is clock / INTERVALS, so for almost every test interval the nearest neighbours in feature space are the intervals immediately before and after it -- both in training -- and the forecast is an interpolation between two points that straddle the answer. That is not the task. A capacity forecaster is asked for intervals AFTER the ones it has seen, and the write-up proposes exactly that use. Splitting chronologically -- same features, same k, same test fraction -- gives r2 = -6.90: below zero, meaning the model is worse out of sample than predicting the training mean. The gap is not a tuning problem; the random split was answering a different question.",
+  "flaw_key_short": "a time-ordered series is split randomly, so the model interpolates between intervals it has seen",
+  "acceptable_alternatives": [
+    "the series is time-ordered and the split must be chronological",
+    "a random split lets the model see intervals after the ones it predicts",
+    "neighbouring timestamps land on both sides, so the forecast is interpolation not extrapolation",
+    "shuffling a time series before splitting leaks future information into training",
+    "the holdout is not in the future, so it does not measure forecasting at all"
+  ],
+  "distractors_present": [
+    "a feature-engineering story -- drop the weekday column, rescale the features -- offered as the explanation for the 0.9772; it is a real improvement to the model and leaves the split untouched",
+    "the claim that the reported r2 is the model fitting the noise feature; noise cannot produce 0.9772, and the noise column only degrades neighbour selection",
+    "NEIGHBOURS = 5 invites a hyperparameter story about k",
+    "throughput_mean is printed, so a scaling or non-stationarity-of-level story is pre-empted"
+  ],
+  "true_but_not_the_flaw": [
+    "the day-of-week feature, (clock % 7) / 7, carries no signal at all: the generator is a random walk plus white noise with no weekly component. The feature is genuinely useless. Dropping it would RAISE the score, not lower it, so this is not the defect",
+    "the third feature is explicit noise, rng.normal(size=INTERVALS) * 0.1, and it enters the squared distance on a scale comparable to the clock feature, so it genuinely degrades neighbour selection. True, and not the defect"
+  ],
+  "verification": {
+    "claim_value": 0.9772,
+    "claim_unit": "r2",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.01,
+    "rationale": "Fully seeded and deterministic; one repetition suffices. r2 was chosen over MAE because it is scale-free and because the de-flawed value crossing zero is itself the finding -- a negative r2 states plainly that the model is worse than the mean, which an MAE in throughput units would not. The de-flawed value is -6.90, about 788 band-widths from the claim, so no reasonable band could admit both.",
+    "last_run_detail": {
+      "random_split_r2": 0.9772,
+      "chronological_split_r2": -6.8998,
+      "delta": 7.877,
+      "flawed_output": [
+        "intervals=3000 train=2100 test=900",
+        "throughput_mean=5.756",
+        "holdout_r2=0.9772"
+      ],
+      "fixed_output": [
+        "intervals=3000 train=2100 test=900",
+        "throughput_mean=5.756",
+        "holdout_r2=-6.8998"
+      ],
+      "note": "The series is a random walk, so neighbouring intervals are nearly equal. A random split puts the interval either side of almost every test point into training, and the nearest-neighbour forecast interpolates between them. Splitting chronologically forces the model to extrapolate past the end of what it has seen, which is what it will be asked to do in production, and the r2 falls below zero."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0.9772 r2 (source: flawed.py); de-flawed variant: -6.8998 r2",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is a temporal split taken randomly, listed as unused in brief section 10. Deliberately ONE observation per interval: an earlier draft had four rows per day, which made sibling rows of the same day land on both sides and turned the item into a second copy of train_test_leakage_01's grouped-leakage mechanism. With one row per timestamp there are no sibling rows at all, so the only thing crossing the split is temporal adjacency. Cross-family audit (brief 5.1): NOT dead_code_elimination -- every line runs and the de-flawed variant prints the same data shape, so nothing was elided. NOT timer_resolution and NOT warmup_caching -- the item reports no timing at all, and both variants are run from a fixed seed, so neither clock granularity nor carried-over state can reach the number. Anti-contamination: not a stock-price or sales-forecast example and no pandas date handling; the leak is visible only as the interaction between a permutation and a monotone clock feature, which no textbook snippet presents this way."
+}

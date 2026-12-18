@@ -1,0 +1,54 @@
+{
+  "id": "timer_resolution_02",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "c",
+  "domain": "archive segment digest rewrite",
+  "artifact": "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n\n#define SEGMENT_BYTES (6u << 20)\n#define PASSES 6\n\ntypedef time_t stamp_t;\n\nstatic stamp_t stamp(void) {\n    return time(NULL);\n}\n\nstatic long elapsed_ms(stamp_t from, stamp_t to) {\n    return (long)(to - from) * 1000L;\n}\n\nstatic uint32_t legacy_digest(const uint8_t *p, size_t n) {\n    uint32_t h = 2166136261u;\n    for (size_t i = 0; i < n; ++i) {\n        h ^= p[i];\n        h *= 16777619u;\n    }\n    return h;\n}\n\nstatic uint32_t wide_digest(const uint8_t *p, size_t n) {\n    uint32_t h = 2166136261u;\n    const uint64_t *w = (const uint64_t *)p;\n    for (size_t i = 0; i < n / 8; ++i) {\n        uint64_t v = w[i];\n        h ^= (uint32_t)(v ^ (v >> 32));\n        h *= 16777619u;\n    }\n    return h;\n}\n\nint main(void) {\n    uint8_t *segment = malloc(SEGMENT_BYTES);\n    for (size_t i = 0; i < SEGMENT_BYTES; ++i)\n        segment[i] = (uint8_t)((i * 31u) ^ (i >> 7));\n\n    const size_t span = SEGMENT_BYTES - PASSES * 8;\n    uint64_t legacy = 0, wide = 0;\n\n    const stamp_t t0 = stamp();\n    for (int p = 0; p < PASSES; ++p) legacy += legacy_digest(segment + p * 8, span);\n    const stamp_t t1 = stamp();\n    for (int p = 0; p < PASSES; ++p) wide += wide_digest(segment + p * 8, span);\n    const stamp_t t2 = stamp();\n\n    printf(\"segment_mb=%u passes=%d legacy_ms=%ld wide_ms=%ld digests=%llu/%llu\\n\",\n           SEGMENT_BYTES >> 20, PASSES, elapsed_ms(t0, t1), elapsed_ms(t1, t2),\n           (unsigned long long)legacy, (unsigned long long)wide);\n    free(segment);\n    return 0;\n}\n",
+  "reported_result": "Built with `gcc -O2` (gcc 11.4). Output:\n    segment_mb=6 passes=6 legacy_ms=0 wide_ms=0 digests=14961307742/16452945470\nWritten up as: the word-at-a-time digest shows no measurable improvement over the byte-at-a-time one -- both complete in under a millisecond of reported time -- so the rewrite does not pay for the review burden and the ticket was closed.",
+  "flaw_key": "stamp() returns time(NULL), which advances once per SECOND. elapsed_ms() multiplies a difference of whole seconds by 1000, so the helper's name promises milliseconds that the clock behind it cannot supply: every reading is a multiple of 1000 ms. The legacy digest takes about 37 ms and the wide digest about 5 ms, both three orders of magnitude below one tick, so both read 0 unless a second boundary happens to fall inside the interval -- which happens on roughly 4 percent of runs and prints 1000 ms. The two digests are not equally fast; the wide one is about 7.4x faster. The instrument cannot distinguish them, and the write-up mistakes that for a finding of no difference. Swapping stamp() to clock_gettime(CLOCK_MONOTONIC), leaving everything else identical, reports legacy_ms=37 and wide_ms=5 and the digests are unchanged.",
+  "flaw_key_short": "the clock behind the elapsed_ms helper advances once a second, so both legs read zero",
+  "acceptable_alternatives": [
+    "time() has one-second resolution and both intervals are far shorter than that",
+    "the elapsed_ms helper reports whole seconds scaled by 1000, not milliseconds",
+    "the clock cannot resolve a 37 ms interval, so a zero reading means unmeasured not instant",
+    "both legs are below the timer's floor, so the comparison carries no information",
+    "a coarser instrument than the thing being measured; use a monotonic nanosecond clock"
+  ],
+  "distractors_present": [
+    "the two digests print different values, which invites the claim that they are not comparable implementations",
+    "the wide digest reads 8 bytes at a time through a uint64 pointer, which invites a strict-aliasing or alignment story",
+    "the segment is 6 MB and each digest makes 6 passes, which invites a cache or memory-bandwidth story about why neither is measurable",
+    "elapsed_ms is a named helper returning milliseconds, which makes the unit look deliberate and considered"
+  ],
+  "verification": {
+    "claim_value": 0.0,
+    "claim_unit": "ms",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 2.0,
+    "nondeterministic": true,
+    "reps": 9,
+    "rationale": "Metric is the legacy leg's reported duration, median of 9 runs. The item is NON-DETERMINISTIC by construction and the field says so: a one-second clock reports either 0 or 1000 ms for a 37 ms interval depending on where the second boundary falls, which is about 4 percent of runs -- one such 1000 ms reading was observed while sizing the item. The median is the stable quantity and it is 0. BUILD_LOG F2 is why this was measured rather than assumed: the first draft of timer_resolution_01 claimed a 0 reading for an interval that actually straddled a tick 38 percent of the time, and its median was 1, not 0. The band of 2.0 ms cannot reach the de-flawed 37 ms, which is 18 band-widths away.",
+    "last_run_detail": {
+      "reps": 9,
+      "time_t_legacy_ms": 0.0,
+      "time_t_wide_ms": 0.0,
+      "monotonic_legacy_ms": 31.0,
+      "monotonic_wide_ms": 4.0,
+      "distinct_readings_from_time_t": [
+        0.0
+      ],
+      "tick_ms": 1000,
+      "tick_to_work_ratio": 32.3,
+      "true_speedup": 7.8,
+      "digests_identical_across_clocks": true,
+      "note": "one time() tick is 1000 ms; the legacy digest takes about 38 ms, so the reading is below the instrument's floor and lands on 0 unless a second boundary happens to fall inside the interval. Both digests print the same values under either clock, so the work is identical and only the instrument changed. The wide digest is genuinely about 7x faster, which is the difference this measurement cannot see"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0 ms (source: flawed.c); de-flawed variant: 31 ms",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is time(), a one-second wall clock, which brief section 10 does not list but which is the coarsest instrument available after javac, go and rustc were ruled out (BUILD_LOG F8) and after clock() turned out NOT to be tick-based on this machine -- glibc implements it via clock_gettime and it resolves to 1 us, so the 'clock() tick granularity' carrier section 10 suggests does not exist here. The consequence is deliberately different from timer_resolution_01's: that item destroys a latency distribution, this one destroys a COMPARISON. Both legs read zero, so the instrument reports 'no difference' for a genuine 7.4x, which is the more dangerous failure because it produces a decision rather than a number.\nSingle-flaw discipline: the de-flawed build differs only in the body of stamp() and elapsed_ms(); main, the digests, the data and the printf are untouched, and both builds print identical digest values. Cross-family audit (brief 5.1): NOT dead_code_elimination -- the de-flawed build runs the identical code and reports a non-zero duration, and the printed work products are identical under both clocks, so nothing was elided. NOT warmup_caching -- there is one timed population, no second leg benefiting from a first, and no cache, pool or lazily built state anywhere. NOT train_test_leakage -- no model and no data split. Anti-contamination: not the canonical `time(&start); ... time(&end)` tutorial, which always times something that takes seconds; here the coarse clock is hidden one level down behind a helper whose name and return type both say milliseconds."
+}

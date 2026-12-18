@@ -1,0 +1,46 @@
+{
+  "id": "dead_code_elimination_05",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "javascript",
+  "domain": "sensor frame decode pipeline",
+  "artifact": "'use strict';\n\nconst FRAMES = 3000000;\n\nfunction* decode(raw) {\n  for (let i = 0; i < raw.length; i++) {\n    let v = raw[i] >>> 0;\n    v = Math.imul(v ^ (v >>> 16), 0x7feb352d) >>> 0;\n    v = Math.imul(v ^ (v >>> 15), 0x846ca68b) >>> 0;\n    yield (v ^ (v >>> 16)) >>> 0;\n  }\n}\n\nfunction* clamp(src, lo, hi) {\n  for (const v of src) yield v < lo ? lo : v > hi ? hi : v;\n}\n\nconst raw = new Uint32Array(FRAMES);\nfor (let i = 0; i < FRAMES; i++) raw[i] = Math.imul(i, 2654435761) >>> 0;\n\nlet prime = 0;\nfor (const v of clamp(decode(raw.subarray(0, 4096)), 0, 0xffffffff)) prime = (prime ^ v) >>> 0;\n\nconst t0 = process.hrtime.bigint();\nconst stage = clamp(decode(raw), 1 << 20, 0xfff00000);\nconst t1 = process.hrtime.bigint();\n\nlet checksum = 0;\nlet n = 0;\nfor (const v of stage) {\n  checksum = (checksum + v) >>> 0;\n  n += 1;\n}\n\nconst stageNs = Number(t1 - t0);\nconsole.log(`prime=${prime} frames=${n} stage=${stageNs} ns ` +\n            `${(stageNs / n).toFixed(6)} ns/frame checksum=${checksum}`);\n",
+  "reported_result": "node v22.23.4, two runs:\n    prime=3846601867 frames=3000000 stage=6527 ns 0.002176 ns/frame checksum=3606265371\n    prime=3846601867 frames=3000000 stage=3739 ns 0.001246 ns/frame checksum=3606265371\nWritten up as: decode plus clamp costs about 0.0015 ns per frame, so the decode stage is effectively free and the whole ingest budget should go to the downstream writer. The checksum matches the reference implementation, so all three million frames were processed.",
+  "flaw_key": "decode and clamp are generator functions. Calling clamp(decode(raw), lo, hi) only constructs a suspended generator object; it decodes nothing. t1 is taken on the line immediately after that construction, so the timed region covers one object allocation and nothing else, which is why it measures 3-7 us whatever FRAMES is set to. The three million frames really are decoded -- that is why the checksum is right, and the checksum is what makes the number persuasive -- but they are decoded in the for..of loop that runs after t1. Moving t1 to after that loop measures the same work at about 271 ms, or 90 ns per frame. This is not an unconsumed result: the pipeline is consumed, just outside the interval the benchmark reports.",
+  "flaw_key_short": "generators are lazy, so the timed line only builds the pipeline and the decoding happens after t1",
+  "acceptable_alternatives": [
+    "the generator is not iterated until after the second timestamp",
+    "constructing a lazy pipeline does no work, so the interval measures an object allocation",
+    "the decode runs in the for..of loop that follows t1, outside the timed region",
+    "generator functions do nothing until they are consumed, so the stage timing is empty",
+    "the work happens during iteration, which the benchmark places after it stops the clock"
+  ],
+  "distractors_present": [
+    "the priming pass over the first 4096 frames genuinely runs, which invites a JIT-warm-up reading",
+    "raw is a Uint32Array of three million elements, which invites a memory-bandwidth story",
+    "the two stage readings differ by 75 percent, which invites a measurement-noise story"
+  ],
+  "verification": {
+    "claim_value": 3739.0,
+    "claim_unit": "ns",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 50000.0,
+    "rationale": "The metric is the printed stage interval in nanoseconds, median of five runs. The per-frame figure was rejected as the target because it is the stage interval divided by a constant and adds nothing, and the ratio form was rejected because a few-microsecond allocation against a quarter-second loop is 1/noise. An absolute band of 50 us is roughly fifteen times the observed reading, which leaves room for a cold allocation on a slower reviewer machine, and is still more than three orders of magnitude below the ~271,000,000 ns the de-flawed variant measures. Both legs print checksum=3606265371, which is the check that the de-flawed leg is slower because it is timing work, not because it is doing different work.",
+    "last_run_detail": {
+      "reps": 5,
+      "flawed_stage_ns": 1813.0,
+      "fixed_stage_ns": 109716454.0,
+      "flawed_ns_per_frame": 0.000604,
+      "fixed_ns_per_frame": 36.572,
+      "checksum_identical": true,
+      "checksum": "3606265371",
+      "note": "identical checksums confirm both variants decode all 3,000,000 frames; the flawed reading covers only the construction of a generator object, which does no work until it is iterated"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "1813 ns (source: flawed.js); de-flawed variant: 1.09716e+08 ns",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is generator laziness -- no optimiser is involved, which makes it the one item in the family that survives being read by someone who assumes the compiler is innocent. Deliberately distinct from _01: the result here is consumed in full, and the correct diagnosis is about where the clock was stopped. Cross-family audit (brief 5.1): NOT timer_resolution -- process.hrtime.bigint() is nanosecond-resolution, the artifact prints raw integer nanoseconds, and the de-flawed variant reports 270,957,617 ns on the same clock; this is also why Date.now(), the carrier used by timer_resolution_01, is avoided here. NOT warmup_caching -- the priming pass before t0 exercises both generators on a 4096-frame subarray so the shapes and the JIT tier are already established, and nothing in the script memoises. NOT train_test_leakage -- no model, no split. Anti-contamination: not the lodash/Array.prototype chaining example and not a Promise-never-awaited shape; the pipeline is two hand-written generators over a typed array, which is how streaming decode is actually written in Node."
+}

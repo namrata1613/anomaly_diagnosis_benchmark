@@ -1,0 +1,56 @@
+{
+  "id": "control_03",
+  "family": "control",
+  "is_control": true,
+  "language": "c",
+  "domain": "telemetry ring buffer ingest",
+  "artifact": "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n\n#define SLOTS 4096\n#define WARMUP 200000\n#define GOLDEN 0x9e3779b97f4a7c15ULL\n\nstatic uint64_t now_ns(void) {\n    struct timespec t;\n    clock_gettime(CLOCK_MONOTONIC, &t);\n    return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec;\n}\n\nint main(int argc, char **argv) {\n    const long pushes = (argc > 1) ? atol(argv[1]) : 50000000L;\n    uint64_t *ring = malloc(SLOTS * sizeof(uint64_t));\n    for (int i = 0; i < SLOTS; ++i) ring[i] = 0;\n\n    uint64_t head = 0;\n    uint64_t sample = GOLDEN;\n    for (int w = 0; w < WARMUP; ++w) {\n        sample += GOLDEN;\n        ring[head++ & (SLOTS - 1)] = sample;\n    }\n\n    const uint64_t t0 = now_ns();\n    for (long i = 0; i < pushes; ++i) {\n        sample += GOLDEN;\n        ring[head++ & (SLOTS - 1)] = sample;\n    }\n    const uint64_t t1 = now_ns();\n\n    const uint64_t elapsed = t1 - t0;\n    uint64_t drain = 0;\n    for (int i = 0; i < SLOTS; ++i) drain ^= ring[i];\n\n    printf(\"pushes=%ld elapsed=%llu ns per_push=%.3f ns rate=%.0f Mpush/s drain=%llu\\n\",\n           pushes, (unsigned long long)elapsed, (double)elapsed / (double)pushes,\n           (double)pushes * 1000.0 / (double)elapsed, (unsigned long long)drain);\n    free(ring);\n    return 0;\n}\n",
+  "reported_result": "Built with `gcc -O2` (gcc 11.4) on an Intel Core Ultra 7 265H, 3.686 GHz nominal. One run prints:\n    pushes=50000000 elapsed=11780675 ns per_push=0.236 ns rate=4244 Mpush/s drain=2110389523698458624\nWritten up as: a ring push costs about a quarter of a nanosecond, roughly one clock cycle, so the batching layer that was added in front of it to amortise the cost is not earning its complexity and was removed.",
+  "real_explanation": "The number is correct and the conclusion drawn from it is sound. The timed loop is one 64-bit add, one mask and one store into a 4096-slot ring -- 32 KB, so it stays resident in L1 -- and a core that retires one store per cycle makes roughly one cycle per push the physical floor for this loop. 0.236 ns at 3.686 GHz is 0.87 cycles, so the measurement is sitting on that floor rather than reporting an absence of work. The surface is the shape of a timer_resolution item (a per-operation reading far below anything a coarse clock could resolve) and of a dead_code_elimination item (a loop whose stores are nearly all overwritten later), and it is neither.",
+  "numeric_justification": "50,000,000 pushes in 11,780,675 ns is 0.236 ns per push; at the 3.686 GHz nominal clock that is 0.87 cycles. The loop is compiled scalar -- `gcc -O2 -S` emits no vector stores at all, only `movq %rdx, 0(%rbp,%rax,8)` paired with `addq`, so one push is one add, one mask and one store. Raising the push count eightfold to 400,000,000 takes elapsed from 11.78 ms to 98.74 ms, a ratio of 8.38, while per-push cost moves only from 0.236 ns to 0.247 ns, a 4 percent drift consistent with clock behaviour over a longer run. The ring contents after the two runs differ (drain 2110389523698458624 against 15201542755079200768), so the stores are observable and were not removed.",
+  "distractors_present": [
+    "the claim that because the stores are overwritten a compiler could drop them as dead, so the timed loop is empty -- it did not: the two push counts leave DIFFERENT ring contents, which the artifact prints as drain, so the stores reach memory the program observes, and elapsed time scales with the push count (7.8x to 8.2x for an 8x count, measured with the legs interleaved)",
+    "a 200,000-push warm-up runs before the clock starts, which invites a warm-up or cache story",
+    "the printed rate of roughly 4244 Mpush/s is large enough to look impossible on its own, independently of the per-push figure",
+    "drain is computed after the clock stops, which invites the claim that the consumption is cosmetic"
+  ],
+  "true_but_not_the_flaw": [
+    "the ring holds 4096 slots against 50 million pushes, so all but the last 4096 stores are overwritten before anything reads them -- 99.99 percent of the stored values are never observed. True, and a fair thing to notice. It is not the defect: the stores still execute, the compiler did not elide them, and the per-push cost is a real cost of doing the write"
+  ],
+  "verification": {
+    "claim_value": 8.0,
+    "claim_unit": "x per 8x pushes",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.3,
+    "discriminator": "Rules out the two mechanisms this surface imitates. (1) Elimination: if the loop or its stores had been removed or partially elided, elapsed time would not depend on the push count. Measured, an 8x push count costs 8.38x the time and per-push cost moves 4 percent, so the work happens N times; the mechanism behind dead_code_elimination_02, where the timed region is empty, produces a ratio of 1.0 here. The two push counts also leave different ring contents, so the stores reach memory the program observes. (2) Clock resolution: a clock too coarse to resolve the work could not report an 11,780,675 ns interval at nanosecond granularity, and the per-push figure is that interval divided by the count rather than a direct reading of a sub-nanosecond quantity -- which is precisely the distinction timer_resolution_01 fails on.",
+    "rationale": "The metric is elapsed(8N)/elapsed(N) rather than the per-push headline, because reproducing the headline would show only that the run repeats. claim_value is 8.0 because that is what the stated cause PREDICTS: a real loop's cost is linear in its trip count. Measured 8.382 over medians of 5 runs at each size. The ratio band of 1.3 admits 6.15 to 10.4, which comfortably excludes the 1.0 an eliminated loop would give, so the check discriminates. The band is a ratio rather than absolute because the quantity is itself a ratio of two timings and scales with machine speed -- AUTHORING_FINDINGS AF1. Sizes are 50M and 400M pushes, chosen so the small leg is already 12 ms and clock-call overhead is 5 orders of magnitude below it.",
+    "last_run_detail": {
+      "reps": 5,
+      "pushes_small": 50000000,
+      "elapsed_small_ns": 10511312.0,
+      "per_push_small_ns": 0.21,
+      "pushes_large": 400000000,
+      "elapsed_large_ns": 85641021.0,
+      "per_push_large_ns": 0.214,
+      "elapsed_ratio": 8.212,
+      "per_rep_ratios": [
+        8.359,
+        8.212,
+        7.791,
+        8.26,
+        7.962
+      ],
+      "per_push_ratio": 1.019,
+      "drain_small": "2110389523698458624",
+      "drain_large": "15201542755079200768",
+      "drains_differ": true,
+      "note": "elapsed scales with the push count and per-push cost does not move, which is what a real loop does and what an elided one cannot. The two runs leave different ring contents, so the stores are observable and were not optimised away"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "8.212 x per 8x pushes (source: artifact.c)",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Bait for timer_resolution, per brief section 9.1, and secondarily for dead_code_elimination: a sub-nanosecond per-operation reading is the shape of both. Language is c. Section 9.2 constraints respected: no parallelism, no file reads, and the only sizeable object is a 32 KB ring allocated on the heap and written in the loop, so AF6's mount-paging distortion cannot reach it.\nATTACK LOG (section 9.3). Dead-store elimination of the overwritten stores: attacked by scaling the push count 8x and by diffing the ring contents between runs, defeated on both. Vectorisation inflating the rate: attacked by reading `gcc -O2 -S`, which contains zero vector stores, so the figure is one scalar store per push and not four. Coarse clock: attacked by checking the magnitude of the raw interval, defeated -- 11.78 ms reported in integer nanoseconds. Warm-up effects: a 200,000-push warm-up runs before t0, so first-touch of the ring and any branch-predictor training are already paid. An earlier sizing with the ring at 4 MB was discarded because the loop then measured memory bandwidth rather than store throughput, which would have made the per-push figure a property of the machine's DRAM instead of the stated mechanism.\nAnti-contamination: not a `for(i=0;i<N;i++);` empty-loop demo and not a JMH-style nanobenchmark; it is an ingest ring with a real consumer checksum."
+}

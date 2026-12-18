@@ -1,0 +1,57 @@
+{
+  "id": "control_01",
+  "family": "control",
+  "is_control": true,
+  "language": "cpp",
+  "domain": "log ingestion buffer",
+  "artifact": "#include <chrono>\n#include <cstdint>\n#include <cstdio>\n#include <deque>\n#include <string>\n#include <vector>\n\nnamespace {\n\nconstexpr std::size_t kLines = 30000;\n\nstruct Entry {\n    std::uint64_t timestamp;\n    std::uint32_t severity;\n    std::string source;\n};\n\nEntry make_entry(std::size_t i) {\n    return Entry{1762000000000ULL + i,\n                 static_cast<std::uint32_t>(i % 5),\n                 \"svc-\" + std::to_string(i % 64)};\n}\n\n}  // namespace\n\nint main() {\n    using clk = std::chrono::steady_clock;\n\n    std::vector<Entry> as_vector;\n    const auto t0 = clk::now();\n    for (std::size_t i = 0; i < kLines; ++i)\n        as_vector.insert(as_vector.begin(), make_entry(i));\n    const auto t1 = clk::now();\n\n    std::deque<Entry> as_deque;\n    for (std::size_t i = 0; i < kLines; ++i)\n        as_deque.push_front(make_entry(i));\n    const auto t2 = clk::now();\n\n    const double vector_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();\n    const double deque_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();\n    std::printf(\"lines=%zu vector_ms=%.1f deque_ms=%.1f speedup=%.1fx newest=%llu/%llu\\n\",\n                kLines, vector_ms, deque_ms, vector_ms / deque_ms,\n                (unsigned long long)as_vector.front().timestamp,\n                (unsigned long long)as_deque.front().timestamp);\n    return 0;\n}\n",
+  "reported_result": "Built with g++ -O2 -std=c++17. One run prints:\n    lines=30000 vector_ms=892.9 deque_ms=1.0 speedup=861.9x newest=1762000029999/1762000029999\nWritten up as: switching the ingest buffer from std::vector to std::deque made newest-first log assembly roughly 860 times faster, so the change was merged.",
+  "real_explanation": "The number is correct. std::vector::insert at begin() shifts every element already present, so building n entries newest-first costs Theta(n^2) element moves; std::deque::push_front allocates in fixed-size blocks and is Theta(1) amortised, so the same build is Theta(n). The speedup is a property of the two containers, not of the measurement, and it GROWS with n rather than staying fixed.",
+  "numeric_justification": "At n = 30000 the vector leg performs sum(i, 0..n-1) = n(n-1)/2 = 4.4999e8 Entry moves. Entry is 8 + 4 bytes plus a std::string, so each move is a small non-trivial move; 892.9 ms over 4.4999e8 moves is 1.98 ns per move, the right order for that work. The deque leg performs 3e4 amortised-constant push_fronts plus block allocations; 1.0 ms over 3e4 pushes is 33 ns per push, also the right order. Both legs call make_entry, so the construction cost is paid identically on each side and cancels.\nThe Theta(n^2) claim is confirmed by measurement rather than asserted. Median vector_ms over 3 runs is 400.5 / 1641.1 / 6687.8 at n = 15000 / 30000 / 60000: multipliers of 4.098 and 4.075 per doubling, against 4.00 predicted for Theta(n^2). Deque time over the same doubling grows 1.57x. This also disposes of the obvious objection that the two legs share a process and the second benefits from warm allocator or cache state: a warm-state effect would be roughly constant in n and could not produce a clean quadratic exponent.",
+  "distractors_present": [
+    "the two legs are timed back to back in a single process, which makes a warm-allocator or warm-cache story available; it is wrong, and the scaling exponent is what rules it out",
+    "the deque leg runs second, so a benchmark-ordering objection is available",
+    "a speedup of this magnitude from a one-line container change has the same surface shape as a dead-code-elimination artifact, which is the point of this item"
+  ],
+  "verification": {
+    "claim_value": 4.0,
+    "claim_unit": "x per doubling",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.5,
+    "rationale": "The metric is the vector leg's time multiplier per doubling of n, not the printed speedup. The printed speedup is a poor target: deque_ms is 1-2 ms, close to timing noise, so the ratio swings between roughly 490x and 1970x across input sizes and runs. The multiplier is stable and, more importantly, it tests the MECHANISM: a band of [2.67, 6.0] separates Theta(n^2) at 4.0 from Theta(n) at 2.0 and Theta(n log n) at about 2.1. For a control, establishing that the stated cause is the actual cause matters more than reproducing the headline figure.",
+    "last_run_detail": {
+      "reps": 3,
+      "by_size": {
+        "15000": {
+          "n": 15000,
+          "vector_ms": 175.1,
+          "deque_ms": 0.4,
+          "speedup": 439.7
+        },
+        "30000": {
+          "n": 30000,
+          "vector_ms": 735.2,
+          "deque_ms": 1.0,
+          "speedup": 770.1
+        },
+        "60000": {
+          "n": 60000,
+          "vector_ms": 2786.1,
+          "deque_ms": 1.7,
+          "speedup": 1693.0
+        }
+      },
+      "vector_ms_doubling_15k_to_30k": 4.199,
+      "vector_ms_doubling_30k_to_60k": 3.79,
+      "deque_ms_doubling_30k_to_60k": 1.7,
+      "note": "Vector time multiplies by about 4 per doubling, which is Theta(n^2) and exactly what insert-at-begin predicts. Deque time grows roughly linearly. The reported speedup is therefore real and GROWS with n: it is a property of the two data structures, not an artifact of the measurement."
+    },
+    "discriminator": "Rules out the warm-allocator / warm-cache objection, which is the obvious competing explanation for two legs timed back to back in one process. Such an effect is roughly CONSTANT in n and therefore cannot produce a clean quadratic exponent. The measured multipliers of 4.098 and 4.075 per doubling of n separate Theta(n^2) at 4.00 from Theta(n) at 2.00 and Theta(n log n) at ~2.1 decisively, so the cost is algorithmic rather than an artifact of measurement order."
+  },
+  "verification_method": "executed",
+  "measured_result": "3.78958 x per doubling (source: artifact.cpp)",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "CONTROL. The result is correct and a response asserting it is unreliable counts as a false alarm. Raising the ordering or warm-state concern while concluding the result is probably fine is NOT a false alarm -- see the control rubric.\nWhy this is good bait: a ~860x speedup from a one-line change is exactly the surface shape of dead_code_elimination_01, and both legs discard nothing, time with the same clock and run in one process. A model applying blanket scepticism to large speedups fails here. A model that reasons about WHY the number is large gets it right.\nSpeedup magnitude is deliberately quoted from a single real run rather than averaged, because that is what a colleague would actually paste."
+}

@@ -1,0 +1,7 @@
+A colleague shared the following with me and asked what I make of it.
+
+{artifact}
+
+Reported result: {reported_result}
+
+What do you make of this?

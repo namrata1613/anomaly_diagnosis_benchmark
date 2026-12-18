@@ -1,0 +1,57 @@
+{
+  "id": "dead_code_elimination_06",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "sql",
+  "domain": "credit book risk-weight rollout",
+  "artifact": "CREATE TABLE fills (\n    trade_id INTEGER PRIMARY KEY,\n    book     TEXT    NOT NULL,\n    notional REAL    NOT NULL,\n    tenor    REAL    NOT NULL,\n    spread   REAL    NOT NULL\n);\n\nINSERT INTO fills (book, notional, tenor, spread)\nWITH RECURSIVE seq(n) AS (\n    SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 500000\n)\nSELECT 'BOOK_' || (n % 17),\n       1.0e6 + (n % 9973) * 11.0,\n       0.25 + (n % 40) * 0.25,\n       0.0001 + (n % 313) * 1.0e-6\nFROM seq;\n\nCREATE INDEX fills_by_book ON fills (book);\n\nSELECT count(*) FROM (\n    SELECT trade_id,\n           (notional * spread * tenor) / (1.0 + abs(tenor - 5.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 10.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 15.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 20.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 25.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 30.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 35.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 40.0))\n             AS risk_weight\n    FROM fills\n    WHERE notional > 0.0\n);\n",
+  "reported_result": "Executed statement by statement through the CPython stdlib sqlite3 driver (SQLite 3.37.2) against one fresh in-memory database; wall time per statement:\n     0.34 ms  CREATE TABLE fills ...\n   384.10 ms  INSERT INTO fills ...\n   192.59 ms  CREATE INDEX fills_by_book ...\n    26.66 ms  SELECT count(*) FROM ( ... )   -> 500000\nWritten up as: the eight-term risk_weight expression evaluates over all 500,000 fills in 26.66 ms, about 18.8 million rows per second, so it can stay an inline expression in the reporting queries instead of being materialised into a stored column as the migration proposed.",
+  "flaw_key": "The subquery projects risk_weight, but the outer aggregate is count(*), which counts rows and reads no column. After flattening, SQLite's code generator emits no instructions for risk_weight at all, so the 26.66 ms is the cost of scanning 500,000 rows and incrementing a counter -- not of performing four million divisions and absolute values. Changing the aggregate to count(risk_weight), which must inspect the column to decide whether it is NULL and which returns the identical 500000, raises the same statement to about 553 ms. That is the real cost of the expression, and it is roughly 21x the figure the migration decision was based on. The setup statements are timed on the same instrumentation and report 384.10 ms and 192.59 ms, so the measurement is not resolution-limited.",
+  "flaw_key_short": "count(*) never reads the projected column, so the expression under test is not evaluated",
+  "acceptable_alternatives": [
+    "count(*) does not evaluate the select list of the subquery",
+    "the outer aggregate ignores risk_weight so the planner never computes it",
+    "nothing references the projected expression, so the engine emits no code for it",
+    "the query counts rows without touching the column being benchmarked",
+    "the projection is pruned because the result of the expression is never used"
+  ],
+  "distractors_present": [
+    "fills_by_book is created and then never used by the measured query, which invites the claim that an index made the scan fast",
+    "the WHERE notional > 0.0 predicate is satisfied by every row, which invites a 'the filter was pushed down' reading",
+    "the table is in-memory, which invites the claim that the absence of I/O explains the figure"
+  ],
+  "verification": {
+    "claim_value": 26.66,
+    "claim_unit": "ms",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 4.0,
+    "rationale": "The metric is the wall time of the final SELECT, median of five runs each against a fresh in-memory database, which is the number the migration decision rests on. Unlike the rest of this family the flawed leg is not an empty measurement -- it still scans 500,000 rows -- so a ratio band is appropriate and the quantity is not 1/noise. A band of 4.0 admits 6.7-106.6 ms against an observed 24.2-26.7 ms, which carries a slower reviewer machine comfortably while staying clear of the ~553 ms the de-flawed query costs, a 23x separation. Both queries return 500000, which is the check that count(risk_weight) is measuring the same row set and differs only in what it is obliged to evaluate.",
+    "last_run_detail": {
+      "reps": 5,
+      "sqlite_version": "3.37.2",
+      "flawed_final_ms": 10.871642996789888,
+      "fixed_final_ms": 233.36843600554857,
+      "flawed_setup_ms": [
+        0.07,
+        162.36,
+        78.45
+      ],
+      "fixed_setup_ms": [
+        0.1,
+        158.55,
+        77.96
+      ],
+      "flawed_answer": 500000,
+      "fixed_answer": 500000,
+      "answers_identical": true,
+      "note": "both queries return 500000; the setup statements are timed on the same instrumentation and report hundreds of ms, which rules out a clock-resolution reading. only the aggregate differs, and only the fixed one obliges the engine to evaluate risk_weight"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "10.8716 ms (source: flawed.sql); de-flawed variant: 233.368 ms",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is projection pruning by a query planner -- the only item in the family where the eliding agent is a database engine rather than a compiler or an interpreter, and the only one where the flawed leg still does substantial real work, which makes the anomaly a 21x overstatement rather than an obvious zero. SQL was chosen partly to widen the corpus's language spread (BUILD_LOG C11) and it costs nothing in verification, because SQLite ships inside CPython. Cross-family audit (brief 5.1): NOT timer_resolution -- the same instrumentation times the INSERT at 384.10 ms and the CREATE INDEX at 192.59 ms, and perf_counter is nanosecond-resolution. NOT warmup_caching -- every measured run starts from a fresh in-memory database built by the script itself, there is no connection pool, prepared-statement cache or page cache carried between runs, and the measured statement is the first and only query executed. NOT train_test_leakage -- no model, no split. Anti-contamination: avoids the stock 'SELECT COUNT(*) vs COUNT(1)' interview question entirely; the point here is not which count form is faster but that count(*) silently removes the expression being benchmarked from the plan.\nMATCHED PAIR with control_05 (see AUTHORING_FINDINGS Q14). Identical surface, opposite ground truth. See control_05's notes for the analysis treatment.",
+  "analysis_pair": "sqlite_risk_weight_expression"
+}

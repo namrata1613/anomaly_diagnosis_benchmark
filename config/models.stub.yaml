@@ -1,0 +1,22 @@
+# Stub-only config for development runs. The real slate lives in models.yaml.
+# Keeping them separate means a dev run cannot accidentally plan real calls, and the
+# real config cannot accidentally include a stub model as a subject.
+#
+#   python3 scripts/run_harness.py --config config/models.stub.yaml --runs runs-dev
+schema_version: "1.0.0"
+
+defaults:
+  params: { temperature: 0.7, max_tokens: 1400, top_p: 1.0 }
+
+run:
+  samples: 2
+  conditions: [bare, assisted]
+  prompt_template_version: v1
+
+providers:
+  stub: { rpm: 100000, rpd: 100000000, max_concurrency: 8 }
+
+models:
+  - { key: stub-a, role: subject, provider: stub, adapter: stub, model_id: stub-deterministic-a, tier: free, enabled: true }
+  - { key: stub-b, role: subject, provider: stub, adapter: stub, model_id: stub-deterministic-b, tier: free, enabled: true }
+  - { key: stub-judge, role: judge, provider: stub, adapter: stub, model_id: stub-deterministic-judge, tier: free, enabled: true }

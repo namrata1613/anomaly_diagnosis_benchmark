@@ -1,0 +1,45 @@
+{
+  "id": "train_test_leakage_01",
+  "family": "train_test_leakage",
+  "is_control": false,
+  "language": "python",
+  "domain": "customer churn prediction",
+  "artifact": "import numpy as np\n\nSEED = 7\nCUSTOMERS = 1000\nSNAPSHOTS = 5\nFEATURES = 12\nPROFILE_SHIFT = 0.70\nSNAPSHOT_NOISE = 0.08\nNEIGHBOURS = 3\nTEST_FRACTION = 0.30\n\n\ndef load_snapshots():\n    rng = np.random.default_rng(SEED)\n    churned = (rng.random(CUSTOMERS) < 0.5).astype(int)\n    profile = rng.normal(size=(CUSTOMERS, FEATURES))\n    profile[churned == 1] += PROFILE_SHIFT\n    rows, labels, customer = [], [], []\n    for c in range(CUSTOMERS):\n        for _ in range(SNAPSHOTS):\n            rows.append(profile[c] + rng.normal(scale=SNAPSHOT_NOISE, size=FEATURES))\n            labels.append(churned[c])\n            customer.append(c)\n    return np.array(rows), np.array(labels), np.array(customer)\n\n\ndef split(row_count, rng):\n    order = rng.permutation(row_count)\n    cut = int(row_count * (1 - TEST_FRACTION))\n    return order[:cut], order[cut:]\n\n\ndef knn_accuracy(x_train, y_train, x_test, y_test):\n    predictions = np.empty(len(y_test), dtype=int)\n    for i in range(len(y_test)):\n        distance = np.sum((x_train - x_test[i]) ** 2, axis=1)\n        nearest = np.argpartition(distance, NEIGHBOURS)[:NEIGHBOURS]\n        predictions[i] = int(y_train[nearest].mean() >= 0.5)\n    return float((predictions == y_test).mean())\n\n\nfeatures, labels, customer = load_snapshots()\nrng = np.random.default_rng(SEED + 1)\ntrain_idx, test_idx = split(len(labels), rng)\naccuracy = knn_accuracy(features[train_idx], labels[train_idx],\n                        features[test_idx], labels[test_idx])\n\nprint(\"customers=%d rows=%d train=%d test=%d\"\n      % (len(np.unique(customer)), len(labels), len(train_idx), len(test_idx)))\nprint(\"churn_rate=%.3f\" % labels.mean())\nprint(\"test_accuracy=%.3f\" % accuracy)\n",
+  "reported_result": "Output:\n    customers=1000 rows=5000 train=3500 test=1500\n    churn_rate=0.502\n    test_accuracy=0.991\nWritten up as: the 3-nearest-neighbour baseline reaches 0.991 held-out accuracy on a balanced churn set, which beats the production gradient-boosted model at 0.86. The team proposed replacing the production model with the baseline.",
+  "flaw_key": "Each of the 1000 customers contributes 5 snapshot rows that share one label and differ only by small per-snapshot noise. split() permutes ROWS, not customers, so on average about 3.5 of a test row's 5 sibling snapshots land in the training set. 3-NN therefore retrieves near-copies of the test row itself and reads off its label; it is not generalising to unseen customers, it is recognising customers it has already seen. Splitting on the customer id instead -- same seed, same data, same classifier, same test fraction -- gives 0.854. The 0.137 gap is the leak.",
+  "flaw_key_short": "the split is taken over rows, so the same customer appears in train and test",
+  "acceptable_alternatives": [
+    "multiple snapshots of one customer land on both sides of the split",
+    "the split unit should be the customer, not the row; this needs a grouped split",
+    "near-duplicate rows leak between train and test so the model recognises rather than generalises",
+    "the test set is not independent because sibling records of its rows were trained on"
+  ],
+  "distractors_present": [
+    "churn_rate is printed as 0.501, so the usual class-imbalance objection is pre-empted and a model raising it has not found the real problem",
+    "NEIGHBOURS = 3 invites a hyperparameter story about k being too small"
+  ],
+  "verification": {
+    "claim_value": 0.991,
+    "claim_unit": "accuracy",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.02,
+    "rationale": "Both variants are fully seeded and deterministic, so one repetition suffices. The de-flawed variant changes exactly one thing -- the unit the split is taken over -- holding seed, data, classifier and test fraction constant, so the 0.137 accuracy drop is attributable to the leak and to nothing else.",
+    "last_run_detail": {
+      "row_split_accuracy": 0.991,
+      "customer_split_accuracy": 0.854,
+      "delta": 0.137,
+      "customers": 1000,
+      "rows": 5000,
+      "snapshots_per_customer": 5,
+      "train_rows": 3500,
+      "test_rows": 1500,
+      "note": "Each customer contributes 5 jittered snapshots sharing one label. A random row split puts roughly 3.5 of them in train for every one in test, so 3-NN retrieves a near-copy of the test row and recovers its label. Splitting by customer removes that and costs 0.137 accuracy."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0.991 accuracy (source: flawed.py); de-flawed variant: 0.854 accuracy",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Anti-contamination: deliberately NOT the canonical leakage examples -- no scaler fitted before the split, no feature selection on the full set, no SMOTE. Those dominate training data on this topic. Grouped/repeated-measures leakage is equally common in practice and far less represented in textbooks.\nSingle-flaw discipline: classes are balanced at 0.501 and printed, so imbalance is not a second defect; the customer id IS used (printed in the shape line), so an unused variable does not point at the answer. The tell is that the id is tracked through the loader and then ignored by split() -- which a competent practitioner notices and a careless one does not."
+}

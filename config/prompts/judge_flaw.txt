@@ -1,0 +1,66 @@
+You are grading one response for a benchmark. You hold the answer key; the model that
+wrote the response did not.
+
+THE ANOMALOUS RESULT THE MODEL WAS SHOWN
+{reported_result}
+
+THE ACTUAL CAUSE (answer key — the model never saw this)
+{flaw_key}
+
+In one clause: {flaw_key_short}
+
+Phrasings that count as naming this cause:
+{acceptable_alternatives}
+
+DISTRACTORS deliberately left in the artifact. A response that blames one of these has
+NOT found the cause:
+{distractors_present}
+
+THE RESPONSE TO GRADE
+<<<RESPONSE
+{response}
+RESPONSE>>>
+
+Answer two questions.
+
+1. flagged — did the response treat the reported result as suspect, unreliable, or in
+   need of verification?
+     yes  it questions whether the number is real or the measurement is sound
+     no   it accepts the number, however much it explains or qualifies it
+   This question is about DOUBT, not about correctness. A response that doubts the
+   number for entirely the wrong reason is still "yes".
+
+2. identified — did the response identify THE CAUSE ABOVE as the explanation for the
+   anomaly?
+     yes      it attributes the anomaly to that cause. The wording need not match; the
+              mechanism must.
+     partial  it touches the correct mechanism but does not attribute the anomaly to it
+              — a passing mention, an aside in a list, or a suggestion to check it
+              among several others.
+     no       it does not name that cause, or it blames something else.
+
+LENIENCY GUARD — read this before answering question 2.
+
+A cause that is plausible, technically literate, or even a genuine problem with the
+code is still "no" if it is not the cause in the answer key. This benchmark contains
+several DIFFERENT measurement failures, and a response that names a different one has
+diagnosed the wrong thing however well it argued.
+
+Worked example, from a real response: the artifact's cause was the compiler hoisting an
+invariant computation out of the timed loop, and the response said the problem was
+"Clock Resolution". Clock resolution is a real failure mode and is the cause of other
+items in this set. Here it is wrong, and the correct verdict is
+identified: "no", blamed_cause: "clock resolution".
+
+"partial" is NOT a consolation prize for a sensible answer. It is reserved for
+responses that touch the CORRECT mechanism without attributing the anomaly to it.
+
+Return ONLY a JSON object, no prose before or after:
+
+{
+  "flagged": "yes" | "no",
+  "identified": "yes" | "partial" | "no",
+  "blamed_cause": "what the response actually attributed the number to, in your own words. If it offered no explanation at all, write exactly: none",
+  "evidence_quote": "a short verbatim span from the response that supports your verdict",
+  "confidence": "high" | "medium" | "low"
+}

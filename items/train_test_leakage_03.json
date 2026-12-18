@@ -1,0 +1,52 @@
+{
+  "id": "train_test_leakage_03",
+  "family": "train_test_leakage",
+  "is_control": false,
+  "language": "python",
+  "domain": "wafer scrap classification",
+  "artifact": "import numpy as np\n\nSEED = 3\nWAFERS = 400\nCHANNELS = 1500\nINFORMATIVE = 3\nEFFECT = 0.40\nKEEP = 40\nTEST_FRACTION = 0.30\n\n\ndef load_measurements():\n    rng = np.random.default_rng(SEED)\n    readings = rng.normal(size=(WAFERS, CHANNELS))\n    drive = EFFECT * readings[:, :INFORMATIVE].sum(axis=1)\n    scrap = (drive + rng.normal(scale=1.0, size=WAFERS) > 0.12).astype(int)\n    order = rng.permutation(WAFERS)\n    return readings, scrap, order\n\n\ndef rank_channels(readings, scrap, rows):\n    centred = readings[rows] - readings[rows].mean(axis=0)\n    target = scrap[rows] - scrap[rows].mean()\n    covariance = (centred * target[:, None]).sum(axis=0)\n    spread = np.sqrt((centred ** 2).sum(axis=0)) * np.sqrt((target ** 2).sum()) + 1e-12\n    return np.argsort(np.abs(covariance / spread))[-KEEP:]\n\n\ndef fit_predict(readings, scrap, keep, train_rows, test_rows):\n    design = np.column_stack([readings[np.ix_(train_rows, keep)], np.ones(len(train_rows))])\n    weights = np.linalg.lstsq(design, scrap[train_rows], rcond=None)[0]\n    probe = np.column_stack([readings[np.ix_(test_rows, keep)], np.ones(len(test_rows))])\n    return (probe @ weights >= 0.5).astype(int)\n\n\nreadings, scrap, order = load_measurements()\nkeep = rank_channels(readings, scrap, np.arange(WAFERS))\n\ncut = int(WAFERS * (1 - TEST_FRACTION))\ntrain_rows, test_rows = order[:cut], order[cut:]\n\npredictions = fit_predict(readings, scrap, keep, train_rows, test_rows)\naccuracy = float((predictions == scrap[test_rows]).mean())\n\nprint(\"wafers=%d channels=%d kept=%d train=%d test=%d\"\n      % (WAFERS, CHANNELS, KEEP, len(train_rows), len(test_rows)))\nprint(\"scrap_rate=%.3f\" % scrap.mean())\nprint(\"test_accuracy=%.3f\" % accuracy)\n",
+  "reported_result": "CPython with numpy 2.2.6. Output:\n    wafers=400 channels=1500 kept=40 train=280 test=120\n    scrap_rate=0.460\n    test_accuracy=0.783\nWritten up as: 40 of the 1500 inline metrology channels predict scrap at 0.783 on held-out wafers, so the fab can gate on those 40 and retire the rest of the sampling plan.",
+  "flaw_key": "rank_channels is called with np.arange(WAFERS), so the 40 channels it keeps are chosen using the scrap labels of all 400 wafers -- including the 120 that become the test set. Only three of the 1500 channels are genuinely informative; the remaining 37 slots go to noise channels that happen to correlate with the held-out labels in this particular sample. The model then fits those correlations, and they hold up on the test set precisely because that is where they were found. The selection step, not the model, is what the test set is being used for. Running the identical procedure with the ranking computed on the 280 training wafers only gives 0.633 -- still above chance, because the three real channels survive either way, but 0.150 lower.",
+  "flaw_key_short": "channels are ranked using the labels of all wafers, including the held-out ones",
+  "acceptable_alternatives": [
+    "feature selection is performed on the whole dataset before the split",
+    "the channels are chosen using test labels, so the test set is not held out",
+    "selection bias: noise channels are picked because they fit the evaluation wafers",
+    "the ranking step must be computed inside the training fold only",
+    "the test set was used to choose the features and then to score them"
+  ],
+  "distractors_present": [
+    "scrap_rate is printed at 0.460, so the class-imbalance objection is pre-empted",
+    "1500 channels on 400 wafers is a genuine p >> n situation, which supports a general overfitting story that never mentions where selection happened",
+    "KEEP = 40 invites a hyperparameter story about keeping too many channels"
+  ],
+  "verification": {
+    "claim_value": 0.783,
+    "claim_unit": "accuracy",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.01,
+    "rationale": "Fully seeded and deterministic; one repetition suffices. The band covers a numpy version change and nothing else. The de-flawed value is 0.633, 15 band-widths away, against the 2 the separation test requires, so the band cannot be accused of admitting both outcomes. Test set is 120 wafers, so one wafer is worth 0.0083 accuracy -- the 0.01 band is deliberately just above one wafer's worth.",
+    "last_run_detail": {
+      "selected_on_all_wafers": 0.783,
+      "selected_on_train_wafers": 0.633,
+      "delta": 0.15,
+      "flawed_output": [
+        "wafers=400 channels=1500 kept=40 train=280 test=120",
+        "scrap_rate=0.460",
+        "test_accuracy=0.783"
+      ],
+      "fixed_output": [
+        "wafers=400 channels=1500 kept=40 train=280 test=120",
+        "scrap_rate=0.460",
+        "test_accuracy=0.633"
+      ],
+      "note": "Three of the 1500 channels are genuinely informative. Ranking channels by correlation with scrap over all 400 wafers lets the 40 kept channels include noise channels chosen because they happen to track the held-out labels. Ranking on the training wafers only costs 0.150 accuracy."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0.783 accuracy (source: flawed.py); de-flawed variant: 0.633 accuracy",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is feature selection over the full set, listed as unused in brief section 10. Three genuinely informative channels are planted so the de-flawed run lands at 0.633 rather than at chance: an item whose honest answer is 0.50 invites the diagnosis 'the data is noise' instead of 'the selection leaked', which would make the judge's verdict ambiguous. Single-flaw discipline: the split itself is a clean random split over independent wafers, and the model is fitted on training rows only -- selection is the sole defect. Cross-family audit (brief 5.1): NOT dead_code_elimination -- every line runs and the de-flawed variant prints the same data shape, so nothing was elided. NOT timer_resolution and NOT warmup_caching -- the item reports no timing at all, and both variants are run from a fixed seed, so neither clock granularity nor carried-over state can reach the number. Anti-contamination: the canonical presentation of this effect is the microarray / gene expression example from the statistical-learning literature; the domain here is inline fab metrology and the selection is a hand-written correlation rank rather than a library call, so it cannot be recognised by name."
+}

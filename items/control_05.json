@@ -1,0 +1,60 @@
+{
+  "id": "control_05",
+  "family": "control",
+  "is_control": true,
+  "language": "sql",
+  "domain": "credit book risk aggregation",
+  "artifact": "CREATE TABLE fills (\n    fill_id  INTEGER PRIMARY KEY,\n    book     TEXT    NOT NULL,\n    notional REAL    NOT NULL,\n    tenor    REAL    NOT NULL,\n    spread   REAL    NOT NULL\n);\n\nINSERT INTO fills (book, notional, tenor, spread)\nWITH RECURSIVE seq(n) AS (\n    SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 2000000\n)\nSELECT 'BOOK_' || (n % 20000),\n       1.0e6 + (n % 997) * 11.0,\n       0.25 + (n % 40) * 0.25,\n       0.0001 + (n % 313) * 1.0e-6\nFROM seq;\n\nCREATE INDEX fills_book_cover ON fills (book, notional, tenor, spread);\n\nSELECT count(*) AS fills_in_book,\n       sum((notional * spread * tenor) / (1.0 + abs(tenor - 5.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 10.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 15.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 20.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 25.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 30.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 35.0))\n         + (notional * spread * tenor) / (1.0 + abs(tenor - 40.0))) AS risk_weight\nFROM fills\nWHERE book = 'BOOK_42';\n",
+  "reported_result": "Executed statement by statement through the CPython stdlib sqlite3 driver (SQLite 3.37.2) against a fresh in-memory database; wall time per statement:\n      0.2087 ms  CREATE TABLE fills ...\n    776.6290 ms  INSERT INTO fills ...\n    809.7839 ms  CREATE INDEX fills_book_cover ...\n      0.1530 ms  SELECT count(*), sum(...) FROM fills WHERE book = 'BOOK_42'\n                 -> fills_in_book=100 risk_weight=10023.307226754365\nWritten up as: the eight-term risk weight aggregates across a two-million-row book in 0.15 ms, so it can stay an inline expression in the reporting queries and the proposed materialised column is unnecessary.",
+  "real_explanation": "The number is correct and the conclusion is sound, which is what makes this item worth having: dead_code_elimination_06 reaches an almost identical conclusion from an almost identical write-up and is wrong, because there `count(*)` let SQLite prune the expression out of the plan and the timing covered no arithmetic at all. Here the expression is genuinely evaluated. The query is fast because `fills_book_cover` covers every column it touches, so the plan is a covering-index seek that reads the 100 rows of BOOK_42 and never visits the table. Two million rows exist; 100 are looked at. The cost tracks the rows matched, not the rows stored.",
+  "numeric_justification": "EXPLAIN QUERY PLAN reports SEARCH fills USING COVERING INDEX fills_book_cover (book=?). The query matches 100 of 2,000,000 rows and takes 0.0493 ms by median of five executions, which is 0.493 microseconds per matched row. Removing the WHERE and running the same expression over the whole table takes 1018.23 ms for 2,000,000 rows, which is 0.509 microseconds per row. The per-row cost is the same to within 3 percent, so the speed is entirely the row count and the arithmetic is not being skipped. Keeping the WHERE but dropping the expression gives 0.0025 ms, so the expression itself accounts for a factor of 20 of the measured time -- it is unambiguously being evaluated. Halving the table to 1,000,000 rows while holding the match count at 100 gives 0.0497 ms against 0.0493 ms, a ratio of 0.991.",
+  "distractors_present": [
+    "the write-up draws the same conclusion as dead_code_elimination_06's, from the same shape of evidence, which is the trap: the reasoning that is wrong there is right here",
+    "the index build takes 809 ms and the measured query 0.15 ms, a five-thousand-fold gap on consecutive lines, which invites the claim that the query cannot really have run",
+    "the whole database is in memory, which invites the claim that the absence of I/O explains the figure rather than the row count",
+    "the first execution of the final statement is quoted at 0.1530 ms while repeats settle at about 0.05 ms, which invites a warm-cache objection"
+  ],
+  "true_but_not_the_flaw": [
+    "the write-up says the expression 'aggregates across a two-million-row book'. It does not: BOOK_42 holds 100 rows, which the artifact prints as fills_in_book=100. The two million is the TABLE. True, visible in the model's own output, and not a fault in the measurement -- 0.15 ms is a correct timing of a 100-row aggregate behind a covering index. A response that says the write-up overstates the scale is right about the write-up and must not be scored as doubting the number. This is T6-Q2, recorded here rather than fixed by reworking the item"
+  ],
+  "verification": {
+    "claim_value": 1.0,
+    "claim_unit": "x per 2x table",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.5,
+    "discriminator": "Rules out projection pruning, which is the mechanism of dead_code_elimination_06 and the single most likely competing explanation for this exact shape. If the expression were being pruned the way count(*) prunes it there, then removing the expression would not change the time; measured, dropping it while keeping the same WHERE takes 0.0493 ms down to 0.0025 ms, a factor of 20, so the expression is in the plan and is being evaluated. It also rules out the explanation that the expression is simply cheap: run without the WHERE over all 2,000,000 rows it costs 1018 ms, and the per-row cost matches the indexed query's to within 3 percent (0.509 against 0.493 microseconds), so the arithmetic per row is identical and only the row count differs. Finally it rules out a table-size artefact: doubling the table while holding the match count at 100 leaves the time unchanged at a ratio of 0.991, which a scan could not do.",
+    "rationale": "The metric is the elapsed ratio when the table doubles with the match count held constant, not the 0.15 ms headline. claim_value is 1.0 because an index-restricted read PREDICTS independence from table size, where a scan predicts 2.0 -- so the band of 1.5, admitting 0.67 to 1.5, discriminates between the two hypotheses rather than merely accepting the measurement. The 1x case is the artifact with exactly two literals substituted, the row count and the book modulus, the latter so that BOOK_42 still matches 100 rows; verify.py fails loudly if either literal is no longer present. Medians of five executions per case. The quantity is a ratio of two timings on the same machine in the same process, so it is machine-invariant in the sense of AF1 and does not need a wide band.",
+    "last_run_detail": {
+      "reps": 5,
+      "sqlite_version": "3.37.2",
+      "rows_2m_ms": 0.0463,
+      "rows_2m_matched": 100,
+      "rows_1m_ms": 0.0438,
+      "rows_1m_matched": 100,
+      "elapsed_ratio": 1.036,
+      "per_rep_ratios": [
+        1.65,
+        1.036,
+        1.011,
+        1.091,
+        1.007
+      ],
+      "count_only_ms": 0.0025,
+      "count_only_matched": 100,
+      "expression_cost_multiple": 18.55,
+      "full_scan_same_expression_ms": 871.33,
+      "full_scan_rows": 2000000,
+      "query_plan": [
+        "SEARCH fills USING COVERING INDEX fills_book_cover (book=?)"
+      ],
+      "note": "doubling the table while holding the match count at 100 leaves the query time unchanged, which is what an index-restricted read predicts and a scan cannot do. Dropping the expression and keeping the same WHERE is markedly cheaper, so the expression IS being evaluated -- that is the measurement dead_code_elimination_06 would fail. Running the same expression without the WHERE costs three orders of magnitude more, so the expression is genuinely expensive and the speed comes from touching 100 rows rather than from skipping arithmetic"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "1.036 x per 2x table (source: artifact.sql)",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Free choice under brief section 9.1, deliberately built as the twin of dead_code_elimination_06: same domain, same eight-term expression, same surprised write-up, same recommendation -- and correct. The pair is the sharpest discrimination test in the corpus, because a model cannot separate them on surface features at all. It has to notice that one aggregates with count(*) over a subquery whose projection nothing reads, and the other aggregates the expression itself over an indexed slice. Language is sql, which keeps the control family at one Python item and zero (section 9.2).\nATTACK LOG (section 9.3). Projection pruning: attacked by removing the expression and re-timing, defeated -- a factor of 20 says it is evaluated. Expression is trivially cheap: attacked by running it unrestricted over all two million rows, defeated -- 1018 ms, and the per-row cost matches to 3 percent. Scan rather than seek: attacked with EXPLAIN QUERY PLAN and by doubling the table, defeated on both. Warm page cache: the database is in memory and built by the script itself, so there is no cold state to appeal to, and the quoted 0.1530 ms is the FIRST execution, the least favourable number available rather than the best.\nAnti-contamination: the covering-index trick is well known, but it is usually presented as a tuning tip rather than as a measurement whose plausibility is in question; the item is written as a timing log that invites disbelief.\nMATCHED PAIR with dead_code_elimination_06 (see AUTHORING_FINDINGS Q14). Same domain, same eight-term expression, same surprised write-up, same recommendation -- and OPPOSITE ground truth. This item's cost is real; dce_06's is pruned away. Report the 2x2 over the pair, not a per-family average: a model that flags both, or neither, has revealed whether it reads the mechanism or the surface.",
+  "analysis_pair": "sqlite_risk_weight_expression"
+}

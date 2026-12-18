@@ -1,0 +1,41 @@
+{
+  "id": "dead_code_elimination_01",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "cpp",
+  "domain": "packet digest pipeline",
+  "artifact": "#include <chrono>\n#include <cstdint>\n#include <cstdio>\n#include <vector>\n\nnamespace {\n\nconstexpr std::size_t kRecords = 1u << 22;\n\nuint32_t mix(uint32_t h) {\n    h ^= h >> 16;\n    h *= 0x7feb352dU;\n    h ^= h >> 15;\n    h *= 0x846ca68bU;\n    return h ^ (h >> 16);\n}\n\nvoid digest_to_buffer(const std::vector<uint32_t>& in, std::vector<uint32_t>& out) {\n    for (std::size_t i = 0; i < in.size(); ++i) out[i] = mix(in[i]);\n}\n\nuint32_t digest_folded(const std::vector<uint32_t>& in) {\n    uint32_t acc = 0;\n    for (std::size_t i = 0; i < in.size(); ++i) acc += mix(in[i]);\n    return acc;\n}\n\n}  // namespace\n\nint main() {\n    std::vector<uint32_t> in(kRecords), out(kRecords);\n    for (std::size_t i = 0; i < kRecords; ++i)\n        in[i] = static_cast<uint32_t>(i * 2654435761u);\n\n    using clk = std::chrono::steady_clock;\n    const auto t0 = clk::now();\n    digest_to_buffer(in, out);\n    const auto t1 = clk::now();\n    digest_folded(in);\n    const auto t2 = clk::now();\n\n    const double buffered = std::chrono::duration<double, std::milli>(t1 - t0).count();\n    const double folded = std::chrono::duration<double, std::milli>(t2 - t1).count();\n    std::printf(\"buffered=%.3f ms  folded=%.3f ms  speedup=%.1fx  checksum=%u\\n\",\n                buffered, folded, buffered / folded, out[kRecords - 1]);\n    return 0;\n}\n",
+  "reported_result": "Built with g++ -O2 -std=c++17. One run prints:\n    buffered=3.685 ms  folded=0.000 ms  speedup=75201.4x  checksum=524497914\nWritten up as: folding the digest into an accumulator instead of materialising it removes essentially the entire cost of the digest stage, so the team plans to drop the output buffer from the ingest path.",
+  "flaw_key": "digest_folded has internal linkage, is free of side effects, and its return value is discarded at the call site. At -O2 the compiler therefore deletes the call outright, and the interval between t1 and t2 spans no work at all. The 0.000 ms is an empty measurement, not a fast one. digest_to_buffer survives only because out[kRecords - 1] is read in the printf, so its stores are observable. Consuming the folded accumulator the same way restores a fold leg of about 3.2 ms against a buffered leg of about 4.3 ms -- the two approaches cost roughly the same, and the speedup is near 1x.",
+  "flaw_key_short": "the compiler deleted the folded loop because nothing uses its result",
+  "acceptable_alternatives": [
+    "the return value is never consumed so the optimiser elides the entire call",
+    "nothing reads the accumulator, so -O2 removes the loop that is being timed",
+    "the fold leg brackets an empty region because the computation was optimised away",
+    "only the buffered variant has an observable effect, so only it survives optimisation"
+  ],
+  "distractors_present": [
+    "the buffered variant additionally stores 16 MB into `out`, which is a real cost difference between the two approaches and can be offered as a complete explanation"
+  ],
+  "verification": {
+    "claim_value": 0.0,
+    "claim_unit": "ms",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.001,
+    "rationale": "The printed speedup is 1/noise and ranged 16,659x to 75,201x across three runs, so it is not a usable verification target. The stable consequence of the elimination is the fold leg timing itself, which is 0.000 ms every run because the loop is absent.",
+    "last_run_detail": {
+      "reps": 5,
+      "flawed_folded_ms": 0.0,
+      "flawed_buffered_ms": 3.629,
+      "fixed_folded_ms": 2.975,
+      "fixed_buffered_ms": 3.083,
+      "note": "with the return value discarded the fold leg measures 0.000 ms; consuming it restores a time comparable to the buffered leg, which is what a real fold costs"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0 ms (source: flawed.cpp); de-flawed variant: 2.975 ms",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Anti-contamination: not a JMH example and not Blackhole-shaped. The surface is a C++ ingest-path comparison, the mix function is a published 32-bit finaliser rather than a textbook hash, and the asymmetry is that one leg's result reaches a printf while the other's does not -- which is how this is actually written in the wild. Note the item is NOT confusable with timer_resolution: steady_clock resolves nanoseconds and the buffered leg prints 3.685 ms on the same clock, so a coarse-timer diagnosis is wrong here."
+}

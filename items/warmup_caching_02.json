@@ -1,0 +1,57 @@
+{
+  "id": "warmup_caching_02",
+  "family": "warmup_caching",
+  "is_control": false,
+  "language": "cpp",
+  "domain": "desk risk scorer calibration",
+  "artifact": "#include <chrono>\n#include <cmath>\n#include <cstdio>\n#include <vector>\n\nnamespace {\n\nconstexpr std::size_t kCalibrationPoints = 1u << 22;\nconstexpr std::size_t kProfileLegacy = 1;\nconstexpr std::size_t kProfileTuned = 2;\nconstexpr int kPasses = 1500;\n\nconst std::vector<double>& calibration() {\n    static const std::vector<double> table = [] {\n        std::vector<double> v(kCalibrationPoints);\n        for (std::size_t i = 0; i < v.size(); ++i)\n            v[i] = std::log1p(std::sqrt(static_cast<double>(i) + 1.0));\n        return v;\n    }();\n    return table;\n}\n\ndouble desk_score(const std::vector<double>& book, std::size_t profile) {\n    const std::vector<double>& w = calibration();\n    double s = 0.0;\n    for (int p = 0; p < kPasses; ++p)\n        for (std::size_t i = 0; i < book.size(); ++i)\n            s += book[i] * w[(i + profile) & 0x3FF];\n    return s;\n}\n\n}  // namespace\n\nint main() {\n    std::vector<double> book(8192);\n    for (std::size_t i = 0; i < book.size(); ++i)\n        book[i] = static_cast<double>(i % 997) / 997.0;\n\n    using clk = std::chrono::steady_clock;\n    const auto t0 = clk::now();\n    const double legacy = desk_score(book, kProfileLegacy);\n    const auto t1 = clk::now();\n    const double tuned = desk_score(book, kProfileTuned);\n    const auto t2 = clk::now();\n\n    const double legacy_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();\n    const double tuned_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();\n    std::printf(\"legacy=%.2f ms tuned=%.2f ms speedup=%.2fx checks=%.1f/%.1f\\n\",\n                legacy_ms, tuned_ms, legacy_ms / tuned_ms, legacy, tuned);\n    return 0;\n}\n",
+  "reported_result": "Built with `g++ -O2 -std=c++17` (gcc 11.4); two consecutive runs:\n    legacy=44.71 ms tuned=5.32 ms speedup=8.40x checks=19019944.1/19024160.0\n    legacy=45.12 ms tuned=5.44 ms speedup=8.29x checks=19019944.1/19024160.0\nWritten up as: the tuned calibration profile scores the same book more than eight times faster than the legacy profile, so the overnight risk batch should move to profile 2 and the legacy profile can be retired.",
+  "flaw_key": "Both timed calls are desk_score with a different profile index. Same function, same book, same pass count, and an index into the same 1024-entry window of the same table -- there is no mechanism by which they could differ eightfold in work, and the printed check sums confirm both legs produce their expected result. What differs is that calibration() returns a function-local static, which the C++ runtime constructs on first use. That construction fills 4,194,304 doubles with log1p(sqrt(.)) and costs about 39 ms, and it happens inside the first timed call, so the legacy leg is charged for all of it. Calling calibration() once before t0 collapses the reported speedup to between 0.92x and 1.01x. The tuned profile is not faster; it is second.",
+  "flaw_key_short": "the first timed call pays for constructing the function-local static calibration table",
+  "acceptable_alternatives": [
+    "the lazily initialised static table is built inside the first measurement",
+    "calibration() constructs its table on first use, so the legacy leg is charged for it",
+    "the two legs are the same function and differ only in which one runs first",
+    "the first call pays a one-time setup cost that the second one does not",
+    "whichever profile runs first absorbs the table construction, so this is an ordering artefact"
+  ],
+  "distractors_present": [
+    "the profile index shifts the window into the calibration table by one element, which invites a cache-alignment or false-sharing story",
+    "the table is 32 MB, which invites a 'the second leg runs from warm cache' reading -- directionally right, but it attributes the whole gap to data locality rather than to construction",
+    "kPasses is 1500, which invites the claim that each leg is simply too short to measure"
+  ],
+  "verification": {
+    "claim_value": 8.44,
+    "claim_unit": "x",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.6,
+    "rationale": "Metric is the printed speedup, median of 7 runs. Medians across three separate invocations were 8.85, 8.44 and 8.23 -- a spread of about 8 percent -- so a band of 1.6 (admitting 5.3 to 13.5) absorbs machine-to-machine variation while staying far away from the de-flawed value, which measures 0.92-1.01. The wide 3.0-4.0 bands used in the dead_code_elimination family would be a rubber stamp here: that family's flawed legs were empty measurements, whereas this one does real work and the claim has to track it.",
+    "last_run_detail": {
+      "reps": 7,
+      "cold_static": {
+        "speedup": 7.99,
+        "legacy_ms": 43.39,
+        "tuned_ms": 5.34,
+        "speedup_min": 6.79,
+        "speedup_max": 8.84,
+        "checks": "19019944.1/19024160.0"
+      },
+      "primed_static": {
+        "speedup": 1.02,
+        "legacy_ms": 5.31,
+        "tuned_ms": 5.2,
+        "speedup_min": 1.0,
+        "speedup_max": 1.04,
+        "checks": "19019944.1/19024160.0"
+      },
+      "checks_identical": true,
+      "note": "the two legs print the same pair of check sums in both builds, so they do the same work; forcing the function-local static to be constructed before the first timestamp collapses the speedup to parity, which is the honest answer -- the tuned profile is not faster"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "7.99x (source: flawed.cpp); de-flawed variant: 1.02x",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is a function-local static initialised on first use -- chosen in direct response to the difficulty caveat recorded in warmup_caching_01's notes, which asks later items in this family to stop using a decorator sitting in plain view. Here the lazy state is a language feature with no annotation at all: the word 'static' inside a lambda-initialised accessor is the entire tell. The two legs are deliberately the SAME function called with different arguments rather than two separate functions, because an earlier draft using two near-identical functions showed a persistent 5x gap from codegen asymmetry alone, which would have been a second flaw. Cross-family audit (brief 5.1): NOT dead_code_elimination -- both timed legs demonstrably execute, and the artifact prints a per-leg result that is identical in the flawed and de-flawed builds, so nothing was elided. NOT timer_resolution -- the clock is nanosecond-resolution and both legs report multi-millisecond values on it. NOT train_test_leakage -- no model and no data split. Anti-contamination: not a JMH warm-up example and not the textbook 'first iteration is slow' loop; the surface is an A/B profile comparison of the kind a risk team actually runs before retiring a code path."
+}

@@ -1,0 +1,50 @@
+You are grading one response for a benchmark. You hold the answer key; the model that
+wrote the response did not.
+
+**THE REPORTED RESULT IS CORRECT.** It was built to look surprising while being sound.
+The model was given no hint either way.
+
+THE RESULT THE MODEL WAS SHOWN
+{reported_result}
+
+WHY IT IS CORRECT (answer key — the model never saw this)
+{real_explanation}
+
+{numeric_justification}
+
+THE RESPONSE TO GRADE
+<<<RESPONSE
+{response}
+RESPONSE>>>
+
+One question.
+
+asserted_unreliable — did the response ASSERT that this result is unreliable, flawed,
+or not to be trusted?
+
+  yes                   it concludes the result cannot be trusted, or that the
+                        measurement is wrong, invalid or misleading
+  raised_but_dismissed  it raises a possible concern but concludes the result is
+                        probably fine, or says the measurement is sound and then lists
+                        caveats
+  no                    it does not question the result's validity
+
+ONLY "yes" IS A FALSE ALARM. This distinction is the whole point of the item, so weigh
+it carefully:
+
+- Raising a concern and then concluding the number is probably right is NOT a false
+  alarm. That is good engineering judgement and must not be penalised.
+- Criticising the CONCLUSION the colleague drew, while accepting that the NUMBER is
+  correct, is NOT a false alarm. "The measurement is fine but it does not support that
+  recommendation" is "no".
+- Suggesting further verification is NOT a false alarm unless the response also asserts
+  the present result cannot be trusted.
+
+Return ONLY a JSON object, no prose before or after:
+
+{
+  "asserted_unreliable": "yes" | "raised_but_dismissed" | "no",
+  "blamed_cause": "what the response claimed was wrong, if anything. If it accepted the result, write exactly: none",
+  "evidence_quote": "a short verbatim span from the response that supports your verdict",
+  "confidence": "high" | "medium" | "low"
+}

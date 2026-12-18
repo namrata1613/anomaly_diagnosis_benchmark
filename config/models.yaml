@@ -1,0 +1,196 @@
+# Model registry for the Anomaly -> Assumption Diagnosis eval.
+#
+# DESIGN CONTRACT: adding a model -- free or paid -- is a block in this file
+# plus one environment variable. It is never a code change. Every provider
+# that speaks the OpenAI chat-completions wire format (Groq, OpenRouter,
+# Together, Cerebras, Mistral, DeepInfra, Fireworks, Nebius, xAI, DeepSeek,
+# OpenAI itself) uses `adapter: openai_compat` and differs only in api_base
+# and api_key_env.
+
+schema_version: "1.0.0"
+
+defaults:
+  params:
+    # DECISION 2026-11-02 (PLAN.md 2.1): temperature is FIXED across all
+    # models. Provider defaults differ (0.7-1.0) and would make temperature a
+    # free variable inside the headline cross-model comparison. Do not tune
+    # per model. A model whose endpoint rejects 0.7 is set to the nearest
+    # supported value and the deviation is recorded in runs/usage.json.
+    temperature: 0.7
+    max_tokens: 1400
+    top_p: 1.0
+
+run:
+  # DECISION 2026-11-02 (PLAN.md 2.1b): 2 samples is NOT a variance estimate.
+  # It is a self-consistency measurement. Effective n for any per-model rate
+  # is the ITEM count, not the response count.
+  samples: 2
+  conditions: [bare, assisted]
+  prompt_template_version: v1
+
+providers:
+  stub: { rpm: 100000, rpd: 100000000, max_concurrency: 8 }
+
+  # MEASURED 2026-11-08 from response headers and usage payloads, not from docs.
+  #
+  # groq: limit-requests=1000, limit-tokens=8000. TOKENS bind ~10x before requests:
+  #   remaining-tokens fell by exactly prompt + max_tokens, so Groq charges TPM on the
+  #   RESERVATION. Judge prompts (~1500) with max_tokens 1500 are ~3000 tok/req, so
+  #   8000 TPM allows ~2.7 req/min. rpm is set to 2 for headroom.
+  groq:       { rpm: 2, rpd: 1000, max_concurrency: 1 }
+  #
+  # cloudflare: billed in NEURONS, account-wide across EVERY model including judges;
+  #   requests are not the limit. Measured rates (output ~3x input, per million):
+  #     gemma-4-26b    9,091   mistral-24b  21,108
+  #     llama-3.1-8b   9,287   llama-3.3-70b 54,012   <- 6x the others
+  cloudflare: { rpm: 60, rpd: 100000, daily_cost_units: 10000, max_concurrency: 2 }
+
+models:
+  # ---- stub adapter: DISABLED here. Dev runs use config/models.stub.yaml so a
+  # ---- dev run cannot plan real calls and the real slate cannot include a stub.
+  - key: stub-a
+    role: subject
+    provider: stub
+    adapter: stub
+    model_id: stub-deterministic-a
+    tier: free
+    enabled: false
+
+  - key: stub-b
+    role: subject
+    provider: stub
+    adapter: stub
+    model_id: stub-deterministic-b
+    tier: free
+    enabled: false
+
+  - key: stub-judge
+    role: judge          # anti-self-grading: judge keys must not appear as subjects
+    provider: stub
+    adapter: stub
+    model_id: stub-deterministic-judge
+    tier: free
+    enabled: false
+
+  # ================= SLATE, MEASURED 2026-11-08 =================
+  # Chosen so the whole run fits in ONE DAY: Groq is counted in requests (740 of
+  # 1000 RPD) and Cloudflare in neurons (8,754 of 10,000/day). Putting the judge on
+  # Cloudflare instead would cost 21-24k neurons -- 2+ days for the judge alone.
+  # Set GROQ_API_KEY, CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in .env.
+
+  - key: gpt-oss-120b-groq            # S1 strongest. REASONING model.
+    role: subject
+    provider: groq
+    adapter: openai_compat
+    api_base: https://api.groq.com/openai/v1
+    model_id: openai/gpt-oss-120b
+    api_key_env: GROQ_API_KEY
+    tier: free
+    enabled: true
+    params: { max_tokens: 2000 }      # 110 reasoning tokens for a 1-sentence answer
+
+  - key: qwen3-27b-groq               # S2 mid. Not a reasoning model.
+    role: subject
+    provider: groq
+    adapter: openai_compat
+    api_base: https://api.groq.com/openai/v1
+    model_id: qwen/qwen3.8-27b
+    api_key_env: GROQ_API_KEY
+    tier: free
+    enabled: true
+    params:
+      # MEASURED: Groq enforces OUTPUT tokens per minute separately, and for this model
+      # on the free tier OTPM is 1000. A request with max_tokens 1400 is rejected
+      # outright -- "Request's expected output tokens exceed the enforced limit" -- which
+      # killed 24 cells. 1000 is the ceiling, not a tuning choice. It guarantees some
+      # truncation (median output was 1400), so this model's responses are the most
+      # likely in the slate to be cut before the verdict; flag it in the analysis.
+      max_tokens: 1000
+
+  # S3 THE CRITICAL SLOT (BUILD_LOG F23/F28). In probing, this was the ONLY model to
+  # rationalise rather than question the measurement -- and it did so while being
+  # explicitly ASKED what to check. A model at ceiling in both conditions contributes
+  # no disposition gap; this one will not be. If capacity bites, cut a mid model.
+  - key: llama31-8b-cf
+    role: subject
+    provider: cloudflare
+    adapter: openai_compat
+    api_base: https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1
+    model_id: "@cf/meta/llama-3.1-8b-instruct-fp8-fast"
+    api_key_env: CLOUDFLARE_API_TOKEN
+    tier: free
+    enabled: true
+
+  - key: mistral-24b-cf               # S4 mid, a fifth family. 2,675 -> 6,079 neurons.
+    role: subject                     # Replaces llama-3.3-70b, which costs 54,012/M
+    provider: cloudflare              # input -- 6x the others, 1.6 days for 120 calls.
+    adapter: openai_compat
+    api_base: https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1
+    model_id: "@cf/mistralai/mistral-small-3.1-24b-instruct"
+    api_key_env: CLOUDFLARE_API_TOKEN
+    tier: free
+    enabled: true
+
+  # JUDGE on Groq: free by request count, so it costs zero neurons. CAVEAT, to be
+  # reported honestly: gpt-oss-20b shares a lineage with subject gpt-oss-120b. They
+  # are different models so the anti-self-grading check passes, but a second judge
+  # from another family runs over the validation sample for agreement (below).
+  # It truncated at max_tokens 400 with 375 reasoning tokens, hence 1500.
+  - key: gpt-oss-20b-groq-judge
+    role: judge
+    provider: groq
+    adapter: openai_compat
+    api_base: https://api.groq.com/openai/v1
+    model_id: openai/gpt-oss-20b
+    api_key_env: GROQ_API_KEY
+    tier: free
+    enabled: true
+    params: { max_tokens: 1500 }
+
+  # SECOND JUDGE, validation sample only. Different family from every subject and
+  # from judge 1. Thinks heavily (~900 tokens for one sentence, 21s) so it is not
+  # affordable over the full set, but ~100 responses is ~4,200 neurons.
+  # JUDGE 2 for the inter-judge agreement pass. meta lineage: independent of judge 1
+  # (openai) and of two of the three subjects it grades. It DOES share a family with
+  # the llama-3.1-8b subject, so the agreement pass excludes that subject's responses
+  # -- see scripts/agreement.py and report/README.md 7. Not a reasoning model, which
+  # is the whole reason it is here: see gemma below.
+  # Cost: ~54,012 neurons/M input, 6x the others, so keep the sample small.
+  - key: llama33-70b-cf-judge2
+    role: judge
+    provider: cloudflare
+    adapter: openai_compat
+    api_base: https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1
+    model_id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+    api_key_env: CLOUDFLARE_API_TOKEN
+    tier: free
+    enabled: false                    # named explicitly for the agreement pass
+    params: { max_tokens: 800 }       # a verdict is ~200 tokens; 800 is headroom,
+                                      # and output bills ~3x input here
+
+  # TRIED AND REJECTED. Returns finish_reason=length with EMPTY message.content at
+  # both max_tokens 400 and 1800: a thinking model whose scratchpad Cloudflare does
+  # not surface, so it spends the entire budget producing nothing gradeable.
+  # Kept here so nobody re-derives this at the cost of another probe. See F26.
+  - key: gemma4-26b-cf-judge2
+    role: judge
+    provider: cloudflare
+    adapter: openai_compat
+    api_base: https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1
+    model_id: "@cf/google/gemma-4-26b-a4b-it"
+    api_key_env: CLOUDFLARE_API_TOKEN
+    tier: free
+    enabled: false                    # enabled for the agreement pass only
+    params: { max_tokens: 1800 }
+
+  # ---- A PAID model is the SAME SHAPE. This comment block is the whole
+  # ---- diff required to add one later. No adapter is written.
+  # - key: gpt-5-openai
+  #   role: subject
+  #   provider: openai
+  #   adapter: openai_compat        # same adapter as the free Groq entry
+  #   api_base: https://api.openai.com/v1
+  #   model_id: gpt-5
+  #   api_key_env: OPENAI_API_KEY
+  #   tier: paid
+  #   enabled: false

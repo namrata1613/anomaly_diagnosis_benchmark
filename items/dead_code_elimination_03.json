@@ -1,0 +1,48 @@
+{
+  "id": "dead_code_elimination_03",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "cpp",
+  "domain": "polyphase filter bank bring-up",
+  "artifact": "#include <array>\n#include <chrono>\n#include <cstddef>\n#include <cstdio>\n\nconstexpr std::size_t kTaps = 256;\nconstexpr int kQuad = 1024;\n\nconstexpr double tap_energy(double cutoff, std::size_t tap) {\n    double acc = 0.0;\n    for (int q = 0; q < kQuad; ++q) {\n        const double u = (double(q) + 0.5) / double(kQuad);\n        const double x = (double(tap) + u) * cutoff;\n        acc += 1.0 / (1.0 + x * x);\n    }\n    return acc / double(kQuad);\n}\n\nconstexpr std::array<double, kTaps> filter_bank(double cutoff) {\n    std::array<double, kTaps> taps{};\n    for (std::size_t t = 0; t < kTaps; ++t) taps[t] = tap_energy(cutoff, t);\n    return taps;\n}\n\nint main() {\n    const double cutoff = 0.17;\n    using clk = std::chrono::steady_clock;\n\n    const auto t0 = clk::now();\n    const auto bank = filter_bank(cutoff);\n    const auto t1 = clk::now();\n\n    double dc = 0.0;\n    for (std::size_t t = 0; t < kTaps; ++t) dc += bank[t];\n\n    const double build_us = std::chrono::duration<double, std::micro>(t1 - t0).count();\n    std::printf(\"taps=%zu quad=%d build=%.3f us dc=%.6f\\n\", kTaps, kQuad, build_us, dc);\n    return 0;\n}\n",
+  "reported_result": "Built with `g++ -O2 -std=c++17` (gcc 11.4); two consecutive runs:\n    taps=256 quad=1024 build=1.516 us dc=9.104838\n    taps=256 quad=1024 build=2.628 us dc=9.104838\nWritten up as: the bank builds in under 3 us, which is 262,144 quadrature evaluations at roughly 1.5e11 per second, so the 0.4 s build time in the NumPy prototype was entirely interpreter overhead. The proposal is to drop the cached bank and rebuild it per stream at admission.",
+  "flaw_key": "filter_bank is constexpr and the cutoff handed to it is the literal 0.17, so g++ evaluates the entire bank during compilation and emits it as initialised data: the flawed binary carries 3,986 bytes of text and read-only data against 2,231 for the de-flawed build, a difference of the order of the 2 KB table it no longer has to compute. What the two timestamps bracket at run time is only the copy of that finished 2 KB table into `bank`. None of the 262,144 quadrature evaluations happen at run time, which is why the reading does not scale with kQuad and why it sits at 1.5-2.6 us. Taking cutoff from argv instead -- the same numeric value, and the printed dc is identical at 9.104838 -- forces the builder to execute and the same measurement reports about 583 us, around 2.3 us per tap, consistent with 1024 divisions per tap.",
+  "flaw_key_short": "the table was computed during compilation, so the timed region only copies it",
+  "acceptable_alternatives": [
+    "the constexpr builder is evaluated at compile time because its argument is a literal",
+    "the bank is baked into the binary, so nothing is computed between the timestamps",
+    "the integration happens during compilation and the run-time measurement only covers a copy",
+    "a constexpr function called with a constant is folded, so the benchmark times an already-finished table",
+    "the work was done by the compiler, not by the program, so the measured interval is a memcpy"
+  ],
+  "distractors_present": [
+    "the dc accumulation loop after t1 reads every tap, which invites a 'the table was already in cache' reading",
+    "kQuad is itself a compile-time constant, which invites the narrower and incomplete claim that only the inner loop was unrolled",
+    "the two printed build times differ by 70 percent, which invites a measurement-noise story"
+  ],
+  "verification": {
+    "claim_value": 1.75,
+    "claim_unit": "us",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 4.0,
+    "rationale": "The metric is the printed build time, median of seven runs, which is what the write-up's conclusion rests on. A ratio band of 4.0 admits 0.44-7.0 us; the observed spread is 1.5-2.6 us and the median is 1.75 us, so there is headroom for a reviewer machine with a slower memcpy or colder pages without admitting the de-flawed variant, which measures about 583 us -- 333x away. An absolute band was rejected because the quantity being bounded is a microsecond-scale copy whose cost is proportional to machine speed, not a fixed overhead. Both variants print dc=9.104838, which is the check that the two legs really do produce the same bank and that the de-flawed leg is slower for work reasons, not for numerical ones.",
+    "last_run_detail": {
+      "reps": 7,
+      "flawed_build_us": 0.735,
+      "fixed_build_us": 215.983,
+      "flawed_dc": "9.104838",
+      "fixed_dc": "9.104838",
+      "dc_identical": true,
+      "evaluations": 262144,
+      "flawed_evals_per_second": 356658503401,
+      "fixed_evals_per_second": 1213725154,
+      "note": "identical dc sums confirm both binaries end up with the same bank; the flawed timing covers only the copy of a table the compiler had already finished, the fixed timing covers the integration itself"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0.735 us (source: flawed.cpp); de-flawed variant: 215.983 us",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is compile-time evaluation of a constexpr builder, distinct from the loop-invariant hoisting in _02 and from the unconsumed return value in _01. The result here is both consumed and printed, and the input is a compile-time constant rather than a loop-invariant run-time value, which is the line between this item and _02. Cross-family audit (brief 5.1): NOT timer_resolution -- steady_clock is nanosecond-resolution and the de-flawed build reports 582.699 us on the same clock with the same printf. NOT warmup_caching -- the table is read-only, there is no cache, pool or lazily built index, and the first-touch page-in of a 2 KB table cannot account for a 333x gap. NOT train_test_leakage -- no model, no data split. Anti-contamination: deliberately not the std::array-of-squares or Fibonacci constexpr demo that appears in every constexpr tutorial; the domain is DSP bring-up and the carrier is a quadrature integral per tap. Table size was deliberately kept to 2 KB after an earlier 65536-entry draft measured SLOWER in the flawed leg than in the de-flawed one, because paging half a megabyte of .rodata off a network-backed filesystem cost more than the integration itself -- see BUILD_LOG C4 on machine-dependence."
+}

@@ -1,0 +1,60 @@
+{
+  "id": "timer_resolution_03",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "python",
+  "domain": "tenant token service CPU accounting",
+  "artifact": "import hashlib\nimport os\n\nREQUESTS = 2000\nPAYLOAD_TERMS = 1300\nTENANT_SALT = \"eu-west-3\"\n\n\ndef clock_us():\n    snapshot = os.times()\n    return (snapshot.user + snapshot.system) * 1.0e6\n\n\ndef handle(request_id):\n    token = \"%s:%d\" % (TENANT_SALT, request_id)\n    for _ in range(PAYLOAD_TERMS):\n        token = hashlib.sha256(token.encode(\"utf-8\")).hexdigest()[:32]\n    return int(token[:8], 16)\n\n\ndef percentile(values, fraction):\n    return values[min(int(fraction * (len(values) - 1)), len(values) - 1)]\n\n\naccepted = 0\ncpu_us = []\nfor i in range(REQUESTS):\n    started = clock_us()\n    accepted += handle(i) & 1\n    cpu_us.append(clock_us() - started)\n\ncpu_us.sort()\nprint(\"requests=%d accepted=%d\" % (REQUESTS, accepted))\nprint(\"cpu_p50_us=%.0f cpu_p95_us=%.0f cpu_p99_us=%.0f cpu_max_us=%.0f\"\n      % (percentile(cpu_us, 0.50), percentile(cpu_us, 0.95),\n         percentile(cpu_us, 0.99), cpu_us[-1]))\nprint(\"cpu_total_ms=%.1f\" % (sum(cpu_us) / 1000.0))\n",
+  "reported_result": "CPython 3.10.12 on Linux. Output:\n    requests=2000 accepted=1005\n    cpu_p50_us=0 cpu_p95_us=0 cpu_p99_us=10000 cpu_max_us=10000\n    cpu_total_ms=760.0\nWritten up as: the handler burns no CPU at all on 95 percent of requests, with a rare 10 ms outlier at p99 worth chasing. Since the median request is free, the pool is I/O-bound and worker concurrency can be raised well above the core count.",
+  "flaw_key": "os.times() is the one clock in the Python standard library that is NOT nanosecond-resolution on Linux: it advances at 100 Hz, one tick every 10,000 us. A request costs about 369 us of CPU, 27 times finer than the tick, so the difference between two readings is 0 for every request that does not happen to span a tick boundary -- which is about 96 percent of them. The p99 of 10,000 us is not a slow request; it is exactly one tick, the smallest non-zero value this instrument can produce. Under time.process_time() the same run reports p50=369 us, p95=516 us, p99=714 us and a max near 1,271 us: there is no 10 ms outlier anywhere. Note what the quantisation does NOT break: cpu_total_ms is 760 against a true 787, within 3.5 percent, because rounding each interval to a tick is unbiased in the sum. The total is sound and every percentile built from the same readings is not, which is why the conclusion drawn here -- that the service is I/O-bound -- is wrong in the direction that matters.",
+  "flaw_key_short": "os.times() advances at 100 Hz, so per-request CPU of 369 us reads as zero",
+  "acceptable_alternatives": [
+    "os.times() has 10 ms resolution and the per-request cost is far below one tick",
+    "the only coarse clock in the standard library is being used for sub-millisecond work",
+    "the 10 ms p99 is one scheduler tick, not a real outlier",
+    "zero CPU per request means below the clock's floor, not free",
+    "use time.process_time or thread_time, which are nanosecond-resolution"
+  ],
+  "distractors_present": [
+    "cpu_total_ms is roughly correct, so a reader who checks the total against wall time finds nothing wrong",
+    "the p99 of 10,000 us looks like a genuine tail worth investigating and the write-up proposes investigating it",
+    "accepted is about half of requests, which invites a story about the branch rather than the clock",
+    "clock_ms sums user and system time, which invites the claim that system time is the missing component"
+  ],
+  "verification": {
+    "claim_value": 0.0,
+    "claim_unit": "us",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 20.0,
+    "nondeterministic": true,
+    "reps": 5,
+    "rationale": "Metric is p50 per-request CPU in microseconds, median of 5 runs. p50 rather than p99 because the p99 is the quantisation artifact itself (exactly one tick) and the p50 is where the instrument's floor is cleanest. Declared non-deterministic because CPU accounting depends on scheduling: the coarse p99 and max sit at one tick every run, but the fine-clock percentiles move by a few percent between runs. The band of 20 us is 5 percent of the de-flawed 369 us and cannot approach it -- 18 band-widths away. An earlier sizing with 110 hash rounds was discarded because the per-request cost was then 34 us and the FIXED leg also printed 0 at millisecond precision, so the two legs did not separate; the work was scaled to 1300 rounds and the report moved to microseconds.",
+    "last_run_detail": {
+      "reps": 5,
+      "os_times": {
+        "p50_us": 0.0,
+        "p95_us": 0.0,
+        "p99_us": 10000.0,
+        "max_us": 10000.0,
+        "total_ms": 660.0
+      },
+      "process_time": {
+        "p50_us": 330.0,
+        "p95_us": 403.0,
+        "p99_us": 723.0,
+        "max_us": 1409.0,
+        "total_ms": 689.2
+      },
+      "tick_us": 10000,
+      "tick_to_work_ratio": 30.3,
+      "total_ratio_coarse_over_fine": 0.958,
+      "note": "one os.times() tick is 10,000 us; one request costs about 373 us of CPU, so every percentile below the top 4% reads 0. The coarse max of exactly 10,000 us is one tick, not a real 10 ms request -- under the fine clock the max is nearer 1,000 us. The totals agree to within a few percent under both clocks, because rounding each interval to a tick is unbiased in the SUM; it is only the per-request distribution that the instrument destroys"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0 us (source: flawed.py); de-flawed variant: 330 us",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is os.times() at 100 Hz, named in brief section 10 and the only one available in Python: BUILD_LOG F7 records that time.time, monotonic, perf_counter, process_time and thread_time all report 1e-09 resolution on Linux, so this is the single Python timer_resolution item that can exist. Re-confirmed while building this family -- resource.getrusage was also measured and advances in 1-5 us steps, so it is NOT a usable coarse carrier either.\nThe deliberate design point is that the TOTAL survives and the DISTRIBUTION does not. A model that checks the total against wall-clock time will find it consistent and may conclude the measurement is sound; the defect is only visible per-request. That also closes the obvious alternative reading that the handler is simply cheap. Cross-family audit (brief 5.1): NOT dead_code_elimination -- the de-flawed build runs the identical code and reports a non-zero duration, and the printed work products are identical under both clocks, so nothing was elided. NOT warmup_caching -- there is one timed population, no second leg benefiting from a first, and no cache, pool or lazily built state anywhere. NOT train_test_leakage -- no model and no data split. Anti-contamination: not the textbook time.time()-vs-perf_counter() comparison, which is about wall clocks; this is CPU accounting, where os.times() is a reasonable-looking choice precisely because it reports user and system time separately."
+}

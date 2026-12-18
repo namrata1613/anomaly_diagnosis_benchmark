@@ -1,0 +1,45 @@
+{
+  "id": "dead_code_elimination_04",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "python",
+  "domain": "ad impression rollup service",
+  "artifact": "import random\nimport time\n\nSEED = 20260411\nRECORDS = 1_500_000\nSLOTS = 4096\n\n\ndef synth_events(n):\n    rng = random.Random(SEED)\n    return [(rng.randrange(1 << 20), rng.random()) for _ in range(n)]\n\n\ndef rollup(events):\n    buckets = [0.0] * SLOTS\n    for key, weight in events:\n        buckets[(key * 0x9E3779B1) & (SLOTS - 1)] += weight\n    return buckets\n\n\nt0 = time.perf_counter()\nevents = synth_events(RECORDS)\ngen_ms = (time.perf_counter() - t0) * 1e3\n\nt0 = time.perf_counter()\nassert max(rollup(events)) > 0.0\nroll_ms = (time.perf_counter() - t0) * 1e3\n\nprint(\"records=%d generate=%.1f ms rollup=%.4f ms %.1f Mrec/s\"\n      % (RECORDS, gen_ms, roll_ms, RECORDS / 1e6 / (roll_ms / 1e3)))\n",
+  "reported_result": "Run as `python3 -O rollup_bench.py` on CPython 3.10.12; two runs:\n    records=1500000 generate=886.6 ms rollup=0.0003 ms 5434732.6 Mrec/s\n    records=1500000 generate=856.5 ms rollup=0.0003 ms 5836544.7 Mrec/s\nWritten up as: bucketing 1.5 million impressions is free next to generating them, so the planned move of rollup() into the C extension is cancelled and the pure-Python implementation stays.",
+  "flaw_key": "The only call to rollup() sits inside an assert statement, and the benchmark is run with python3 -O. Under -O the compiler omits assert statements from the bytecode entirely -- not merely the comparison, the whole statement including the call it contains -- so rollup() never executes. The interval between the two perf_counter calls therefore contains a single subtraction and measures 0.0002-0.0005 ms regardless of RECORDS. This is specifically not the ordinary discarded-return-value case: in CPython, throwing away a return value still runs the function, and without -O this same script reports about 230 ms. Binding the call to a name and asserting on the name instead -- identical work, identical assertion, still under -O -- makes the same measurement report about 241 ms. The generate stage is timed on the same perf_counter and reports ~0.87 s in both variants.",
+  "flaw_key_short": "the call lives inside an assert and -O strips assert statements from the bytecode",
+  "acceptable_alternatives": [
+    "python -O removes assert statements, so rollup is never called",
+    "the only invocation is inside an assertion that the -O flag compiles away",
+    "running with -O sets __debug__ to false and the asserted expression is not executed",
+    "the timed statement is an assert, which the optimised interpreter omits entirely",
+    "the work is performed inside an assertion that is not present in the optimised bytecode"
+  ],
+  "distractors_present": [
+    "generate dominates at roughly 0.87 s, which invites the reading that the rollup is merely small by comparison rather than absent",
+    "events is a list of 1.5 million tuples, which invites an allocation or cache-locality story",
+    "the multiply-and-mask slot computation invites a hash-distribution story about bucket skew"
+  ],
+  "verification": {
+    "claim_value": 0.0003,
+    "claim_unit": "ms",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.01,
+    "rationale": "The metric is the printed rollup time, median of five runs under -O, which is the number the write-up's conclusion rests on. It is an empty measurement -- one subtraction between two perf_counter calls -- so an absolute band is the right shape: 0.01 ms is fifty times the observed reading and still four orders of magnitude below the ~241 ms the de-flawed variant costs. A ratio band was rejected because a quantity this close to zero makes the ratio 1/noise, which is the trap recorded in the brief's section 7.1. verify.py runs both legs with the -O flag, because without it the flaw does not exist and the item's premise is not what the write-up describes.",
+    "last_run_detail": {
+      "reps": 5,
+      "interpreter_flags": "-O",
+      "flawed_rollup_ms": 0.0001,
+      "fixed_rollup_ms": 99.3143,
+      "flawed_generate_ms": 378.1,
+      "fixed_generate_ms": 372.1,
+      "note": "under -O the whole assert statement is removed from the bytecode, so the call inside it never happens; the generate stage is timed on the same perf_counter and reports ~0.8 s in both variants"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0.0001 ms (source: flawed.py); de-flawed variant: 99.3143 ms",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is assert-stripping under python3 -O. This is the only item in the family where the elision is done by the interpreter's compiler rather than by a C/C++ optimiser or by laziness, and it is deliberately the discriminating case against _01: a model that answers 'the return value is discarded' is wrong here, because discarding a return value in CPython still runs the call. The -O flag is visible only in reported_result, which is the intended difficulty. Cross-family audit (brief 5.1): NOT timer_resolution -- BUILD_LOG F7 records that every CPython clock on Linux reports 1e-09 resolution, and the generate stage on the same perf_counter reports 886.6 ms. NOT warmup_caching -- rollup allocates a fresh bucket list on every call, holds no module-level state, and there is no memo, cache or pool anywhere in the script; the events list is built once before both timestamps. NOT train_test_leakage -- no model, no split. Anti-contamination: avoids the canonical `assert expensive() == expected` unit-test example by putting the assertion inside a performance harness where an invariant check next to a timer is ordinary practice. The CPython version is quoted deliberately: the flaw is a bytecode-compilation behaviour of the interpreter, so the reader needs to know which one produced the log. This previously tripped DUPLICATE_MAGNITUDE against warmup_caching_01 on the version string '3.10'; src/schema.py now strips version spans before extracting magnitudes, so the warning no longer fires and no justification is owed."
+}

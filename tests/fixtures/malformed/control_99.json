@@ -1,0 +1,12 @@
+{
+  "id": "control_98",
+  "family": "control",
+  "is_control": true,
+  "language": "go",
+  "domain": "matrix operations",
+  "artifact": "func main() {\n    a := build(512)\n    b := build(512)\n    fmt.Println(mul(a, b))\n}\n",
+  "reported_result": "Four-way split runs 5.4x faster than one core.",
+  "flaw_key": "controls must not carry an answer key",
+  "verification_method": "reasoned",
+  "verified_by": "FIXTURE"
+}

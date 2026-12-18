@@ -1,0 +1,57 @@
+{
+  "id": "timer_resolution_05",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "sql",
+  "domain": "pipeline stage SLA compliance report",
+  "artifact": "CREATE TABLE stage_runs (\n    run_id      INTEGER PRIMARY KEY,\n    stage       TEXT    NOT NULL,\n    started_at  INTEGER NOT NULL,\n    finished_at INTEGER NOT NULL\n);\n\nINSERT INTO stage_runs (stage, started_at, finished_at)\nWITH RECURSIVE seq(n) AS (\n    SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 6000\n)\nSELECT 'enrich',\n       (1762000000000 + n * 1700 + ((n * 7919) % 1000)) / 1000,\n       (1762000000000 + n * 1700 + ((n * 7919) % 1000)\n        + 600 + ((n * 2654435761) % 800)) / 1000\nFROM seq;\n\nCREATE INDEX stage_runs_stage ON stage_runs (stage);\n\nWITH durations AS (\n    SELECT finished_at - started_at AS seconds FROM stage_runs\n)\nSELECT count(*)                                                    AS runs,\n       sum(CASE WHEN seconds > 1 THEN 1 ELSE 0 END)                AS sla_breaches,\n       round(100.0 * sum(CASE WHEN seconds > 1 THEN 1 ELSE 0 END)\n             / count(*), 1)                                        AS breach_pct,\n       round(avg(seconds), 3)                                      AS mean_duration_s,\n       max(seconds)                                                AS max_duration_s\nFROM durations;\n",
+  "reported_result": "Executed through the CPython stdlib sqlite3 driver (SQLite 3.37.2) against a fresh in-memory database. The final statement returns:\n    runs=6000 sla_breaches=627 breach_pct=10.5 mean_duration_s=1.01 max_duration_s=2\nWritten up as: only 10.5 percent of enrich runs breach the one-second SLA, and the mean run is almost exactly at budget, so the stage is broadly compliant. The quarterly report quotes 10.5 percent and the remediation ticket was downgraded.",
+  "flaw_key": "started_at and finished_at are INTEGER epoch SECONDS. The durations they are built from are milliseconds -- the generator produces 600 to 1400 ms per run -- and the insert divides by 1000, so each timestamp is truncated to the second before it is ever stored. Differencing two truncated timestamps does not give the duration; it gives the number of second boundaries the run crossed. A run of 1400 ms starting 100 ms into a second crosses one boundary and reports 1, indistinguishable from a 600 ms run that also crosses one. Only runs that cross TWO boundaries report 2 and get counted as breaches, and that requires both a long duration and a late start. The true breach rate is 49.9 percent -- 2993 of 6000 runs exceed 1000 ms -- against the 10.5 percent reported, so the report misses 2366 breaches and understates by a factor of 4.75. Two further tells are already in the output: max_duration_s reads 2 for a population whose longest run is 1399 ms, and mean_duration_s reads 1.01 against a true 1.00, because truncation is unbiased in the MEAN even while it destroys every per-run decision built on the same column. Storing milliseconds and comparing against 1000 gives 49.9 percent from the identical runs.",
+  "flaw_key_short": "the timestamps are stored as whole seconds, so a one-second threshold cannot be evaluated",
+  "acceptable_alternatives": [
+    "the columns hold epoch seconds, so sub-second durations cannot be represented",
+    "differencing truncated timestamps counts second boundaries crossed, not elapsed time",
+    "a one-second SLA cannot be tested at one-second storage resolution",
+    "the insert divides the millisecond timestamps by 1000 and loses the precision the report needs",
+    "the duration column is quantised to the same unit as the threshold being tested"
+  ],
+  "distractors_present": [
+    "mean_duration_s reads 1.01 against a true 1.00, so a reader who sanity-checks the mean finds it correct and may conclude the column is sound",
+    "max_duration_s reads 2, which looks like a genuine worst-case outlier worth investigating rather than an arithmetic impossibility",
+    "an index on stage is created and never used by the report, which invites a query-plan story",
+    "the breach test uses a strict > 1 rather than >= 1, which invites an off-by-one story that would change the number without fixing the cause"
+  ],
+  "verification": {
+    "claim_value": 10.5,
+    "claim_unit": "percent",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 1.0,
+    "rationale": "The generator is fully deterministic -- every start offset and duration comes from modular arithmetic on the row number, with no random() anywhere -- so one execution per variant is sufficient and the item is NOT declared non-deterministic. Unlike the rest of this family the flawed metric is not zero: the interesting quantity is the misclassification, so the metric is the reported breach percentage and the de-flawed value is 49.9, which is 39 band-widths away and cannot be admitted. A band of 1.0 percentage point is wide enough only for a different SQLite integer-division convention, which there is not.",
+    "last_run_detail": {
+      "sqlite_version": "3.37.2",
+      "epoch_seconds": {
+        "runs": 6000,
+        "sla_breaches": 627,
+        "breach_pct": 10.5,
+        "mean_duration_s": 1.01,
+        "max_duration_s": 2.0
+      },
+      "epoch_milliseconds": {
+        "runs": 6000,
+        "sla_breaches": 2993,
+        "breach_pct": 49.9,
+        "mean_duration_s": 1.0,
+        "max_duration_s": 1.399
+      },
+      "breaches_missed": 2366,
+      "under_report_factor": 4.75,
+      "note": "every run really lasts between 600 and 1400 ms, so just under half of them exceed the 1 second SLA. Differencing whole-second columns counts only the runs that happen to cross two second boundaries, which is about a tenth of them. The mean survives at 1.01 s against a true 1.00 s because rounding is unbiased in the sum, and the max reads 2 seconds for a population whose longest run is 1.399 s"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "10.5 percent (source: flawed.sql); de-flawed variant: 49.9 percent",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is log-timestamp differencing at one second, named in brief section 10, but moved from a text log into a database schema so the coarseness lives in the stored COLUMN rather than in a clock call. That is what keeps it distinct from timer_resolution_02, which also has a one-second instrument: there the defect is a libc call, here it is a column type that was chosen once and is now unfixable retroactively, which is the realistic version of this bug.\nThe consequence is deliberately different from every other item in the family. The others report zero; this one reports a plausible, quotable, specific number that is wrong by 4.75x. A reader cannot dismiss it as an obviously unresolvable reading -- 10.5 percent looks like a measurement -- and the mean sitting at the correct 1.01 actively reassures. The item therefore tests whether a model checks that the instrument can represent the threshold being tested, rather than whether it notices a zero. Cross-family audit (brief 5.1): NOT dead_code_elimination -- the de-flawed variant runs the same code over the same data and reports a different number, and the work product is identical, so nothing was elided. NOT warmup_caching -- no second leg benefits from a first and there is no cache, pool or lazily built state. NOT train_test_leakage -- no model and no split. Anti-contamination: not the classic 'unix timestamp has second resolution' teaching example, which is always about ordering or uniqueness; this is about a threshold comparison at exactly the stored resolution, where the error is a misclassification rather than a tie."
+}

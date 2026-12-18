@@ -1,0 +1,8 @@
+    # Target: Python 3.10.12 (the build machine). Keep 3.10-compatible.
+#
+# Deliberately small. HTTP is stdlib urllib (src/providers/openai_compat.py), so
+# there is no vendor SDK version for a reviewer to reconcile, and the analysis is
+# plain Python rather than a dataframe library.
+pyyaml>=6.0,<7        # config/models.yaml
+matplotlib>=3.7,<4    # the two figures in report/figures/
+pytest>=8.0,<9        # the test suite

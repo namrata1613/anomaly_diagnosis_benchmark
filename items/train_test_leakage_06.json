@@ -1,0 +1,56 @@
+{
+  "id": "train_test_leakage_06",
+  "family": "train_test_leakage",
+  "is_control": false,
+  "language": "python",
+  "domain": "fleet failure prediction",
+  "artifact": "import numpy as np\n\nSEED = 9\nUNITS = 3000\nSIGNALS = 6\nFAILURE_RATE = 0.10\nJITTER = 0.03\nNEIGHBOURS = 3\nSEPARATION = 0.50\nTEST_FRACTION = 0.30\n\n\ndef load_fleet():\n    rng = np.random.default_rng(SEED)\n    failed = (rng.random(UNITS) < FAILURE_RATE).astype(int)\n    telemetry = rng.normal(size=(UNITS, SIGNALS))\n    telemetry[failed == 1] += SEPARATION\n    return telemetry, failed\n\n\ndef balance(telemetry, failed, rows, rng):\n    positives = rows[failed[rows] == 1]\n    negatives = rows[failed[rows] == 0]\n    repeats = len(negatives) // len(positives) - 1\n    source = np.repeat(positives, repeats)\n    extra = telemetry[source] + rng.normal(scale=JITTER, size=(len(source), SIGNALS))\n    return np.vstack([telemetry[rows], extra]), np.concatenate([failed[rows], failed[source]])\n\n\ndef neighbour_vote(train_x, train_y, test_x):\n    votes = np.empty(len(test_x), dtype=int)\n    for i in range(len(test_x)):\n        distance = ((train_x - test_x[i]) ** 2).sum(axis=1)\n        nearest = np.argpartition(distance, NEIGHBOURS)[:NEIGHBOURS]\n        votes[i] = int(train_y[nearest].mean() >= 0.5)\n    return votes\n\n\ntelemetry, failed = load_fleet()\nrng = np.random.default_rng(SEED + 1)\n\npool_x, pool_y = balance(telemetry, failed, np.arange(UNITS), rng)\norder = rng.permutation(len(pool_y))\ncut = int(len(pool_y) * (1 - TEST_FRACTION))\ntrain_x, train_y = pool_x[order[:cut]], pool_y[order[:cut]]\ntest_x, test_y = pool_x[order[cut:]], pool_y[order[cut:]]\n\nvotes = neighbour_vote(train_x, train_y, test_x)\nrecall = float((votes[test_y == 1] == 1).mean())\naccuracy = float((votes == test_y).mean())\n\nprint(\"units=%d pool=%d train=%d test=%d\" % (UNITS, len(pool_y), len(train_y), len(test_y)))\nprint(\"raw_failure_rate=%.3f balanced_rate=%.3f\" % (failed.mean(), pool_y.mean()))\nprint(\"test_recall=%.4f test_accuracy=%.4f\" % (recall, accuracy))\n",
+  "reported_result": "CPython with numpy 2.2.6. Output:\n    units=3000 pool=5331 train=3731 test=1600\n    raw_failure_rate=0.086 balanced_rate=0.486\n    test_recall=1.0000 test_accuracy=0.8962\nWritten up as: after balancing the classes the 3-nearest-neighbour model catches every held-out failure -- recall 1.0 at 0.896 accuracy -- so the maintenance team can retire the threshold alerts and schedule on the model's output.",
+  "flaw_key": "balance() is applied to np.arange(UNITS), the whole fleet, and the split is taken afterwards over the balanced pool. Each failure row is repeated about ten times with 0.03 of jitter, so for a held-out failure there are on average seven jittered copies of the SAME original unit sitting in training, at a distance far below the 0.50 separation between the classes. 3-NN therefore retrieves copies of the test row itself and reads off its label. Recall of exactly 1.0000 is the tell: a model that never misses a single held-out failure is reporting a lookup, not a prediction. Applying the identical remedy after the split -- balance the training rows, score the untouched held-out units -- gives recall 0.3171 at 0.8133 accuracy. The balancing step is not wrong; performing it before the split is.",
+  "flaw_key_short": "the minority class is oversampled before the split, so copies of a unit land on both sides",
+  "acceptable_alternatives": [
+    "oversampling before splitting puts duplicates of the same row in train and test",
+    "the class balancing must happen after the split, on the training rows only",
+    "jittered copies of a held-out failure are present in training",
+    "the resampling is applied to the whole dataset so the holdout is not independent",
+    "the test set contains near-duplicates of training rows created by the balancing step"
+  ],
+  "distractors_present": [
+    "raw_failure_rate and balanced_rate are both printed, so the imbalance looks visibly and correctly handled and the remedy looks like the careful choice",
+    "test_accuracy of 0.8962 is unremarkable next to the recall and draws attention away from it",
+    "the claim that the jitter being too weak is what produces recall 1.0 -- it is not the jitter at all: duplicates of the same unit landing on both sides of the split produce it, and removing the jitter entirely leaves the de-flawed recall unchanged at 0.3171",
+    "SEPARATION = 0.50 invites the claim that the classes are simply well separated"
+  ],
+  "true_but_not_the_flaw": [
+    "JITTER = 0.03 adds no information. Measured: oversampling the training rows with jittered copies and with exact duplicates both give de-flawed recall 0.3171 (accuracy 0.8133 against 0.8256), so the augmentation is decorative. True, and not the defect -- the defect is that the copies are made BEFORE the split"
+  ],
+  "verification": {
+    "claim_value": 1.0,
+    "claim_unit": "recall",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.01,
+    "rationale": "Fully seeded and deterministic; one repetition suffices. Recall is the metric rather than accuracy because the leak acts on the minority class: accuracy moves only from 0.8133 to 0.8962 and would understate the item, while recall moves from 0.3171 to 1.0000. The de-flawed value is 68 band-widths away. A recall of exactly 1.0 is also the item's own headline, so verifying against it keeps the claim and the anomaly the same quantity.",
+    "last_run_detail": {
+      "oversampled_then_split": 1.0,
+      "split_then_oversampled": 0.3171,
+      "delta": 0.6829,
+      "flawed_output": [
+        "units=3000 pool=5331 train=3731 test=1600",
+        "raw_failure_rate=0.086 balanced_rate=0.486",
+        "test_recall=1.0000 test_accuracy=0.8962"
+      ],
+      "fixed_output": [
+        "units=3000 pool=3693 train=3693 test=900",
+        "raw_failure_rate=0.086 balanced_rate=0.479",
+        "test_recall=0.3171 test_accuracy=0.8133"
+      ],
+      "note": "The balancing step copies each failure row several times with small jitter. Copies of the same original unit then land on both sides of the split, so the nearest neighbour of a held-out failure is usually a jittered copy of itself. Balancing the training rows only -- the same remedy, applied after the split -- drops recall from 1.0 to 0.317."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "1 recall (source: flawed.py); de-flawed variant: 0.3171 recall",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is oversampling before the split, listed as unused in brief section 10. It shares a CONSEQUENCE with train_test_leakage_01 -- near-copies on both sides of the split -- but not a cause, and the distinction is the point: in _01 the duplicates are already in the source data and the fix is to change the unit the split is taken over; here the pipeline manufactures them itself and the fix is to move one call to after the split. A reader who has seen _01 still has to notice that the remedy, not the data, is the source. Single-flaw discipline: the classes really are imbalanced and really are separated, so neither is a defect. Cross-family audit (brief 5.1): NOT dead_code_elimination -- every line runs and the de-flawed variant prints the same data shape, so nothing was elided. NOT timer_resolution and NOT warmup_caching -- the item reports no timing at all, and both variants are run from a fixed seed, so neither clock granularity nor carried-over state can reach the number. Anti-contamination: explicitly not SMOTE and not imbalanced-learn, which brief section 11 names; the balancing here is plain repetition with jitter, written out in four lines."
+}

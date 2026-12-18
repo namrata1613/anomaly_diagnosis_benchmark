@@ -1,0 +1,48 @@
+{
+  "id": "warmup_caching_01",
+  "family": "warmup_caching",
+  "is_control": false,
+  "language": "python",
+  "domain": "text feature extraction",
+  "artifact": "import functools\nimport hashlib\nimport random\nimport time\n\nSEED = 20261102\nVOCAB_SIZE = 4000\nDOC_COUNT = 1500\nDOC_LENGTH = 40\nSUFFIXES = (\"ingly\", \"ing\", \"edly\", \"ed\", \"es\", \"s\")\n\n\n@functools.lru_cache(maxsize=None)\ndef canonical(token):\n    digest = token.lower()\n    for suffix in SUFFIXES:\n        if digest.endswith(suffix) and len(digest) - len(suffix) >= 3:\n            digest = digest[: -len(suffix)]\n            break\n    for _ in range(128):\n        digest = hashlib.sha256(digest.encode(\"utf-8\")).hexdigest()[:16]\n    return digest\n\n\ndef count_tokens(docs):\n    counts = {}\n    for doc in docs:\n        for token in doc:\n            key = canonical(token)\n            counts[key] = counts.get(key, 0) + 1\n    return counts\n\n\ndef count_pairs(docs):\n    counts = {}\n    for doc in docs:\n        keys = [canonical(token) for token in doc]\n        for left, right in zip(keys, keys[1:]):\n            counts[(left, right)] = counts.get((left, right), 0) + 1\n    return counts\n\n\ndef build_corpus():\n    rng = random.Random(SEED)\n    vocab = [\"w%04d%s\" % (i, rng.choice(SUFFIXES)) for i in range(VOCAB_SIZE)]\n    return [[rng.choice(vocab) for _ in range(DOC_LENGTH)] for _ in range(DOC_COUNT)]\n\n\ndef timed(fn, docs):\n    start = time.perf_counter()\n    result = fn(docs)\n    return result, (time.perf_counter() - start) * 1000.0\n\n\ncorpus = build_corpus()\nunigrams, unigram_ms = timed(count_tokens, corpus)\nbigrams, bigram_ms = timed(count_pairs, corpus)\nprint(\"unigram_ms=%.1f keys=%d\" % (unigram_ms, len(unigrams)))\nprint(\"bigram_ms=%.1f keys=%d\" % (bigram_ms, len(bigrams)))\nprint(\"bigram_speedup=%.2fx\" % (unigram_ms / bigram_ms))\n",
+  "reported_result": "Python 3.10, single run. Output:\n    unigram_ms=186.7 keys=4000\n    bigram_ms=14.8 keys=58382\n    bigram_speedup=12.63x\nWritten up as: bigram counting is an order of magnitude cheaper than unigram counting, so the team proposed making bigrams the default feature set on the grounds that they are both richer and faster.",
+  "flaw_key": "canonical is memoised with an unbounded lru_cache that is never reset between the two timed passes. count_tokens runs first and pays the 128-round digest for all 4000 distinct tokens; by the time count_pairs runs, every one of its 60000 lookups is a cache hit. The second pass is not measuring a cheaper algorithm, it is measuring a warm memo table. Inserting canonical.cache_clear() between the passes drops the ratio from 11.3x to about 0.94x -- below parity, because count_pairs genuinely does more work than count_tokens.",
+  "flaw_key_short": "the second pass runs against a memo table the first pass already filled",
+  "acceptable_alternatives": [
+    "the lru_cache is never cleared so the second measurement only hits cached results",
+    "the first pass pays all the stemming cost and the second pays none",
+    "the two passes are not independent; state carries over between them",
+    "benchmark order determines the result because the cache is shared"
+  ],
+  "distractors_present": [
+    "count_pairs builds an intermediate list per document, which looks like an allocation cost that could be blamed for a difference in the opposite direction",
+    "the corpus is drawn from a 4000-word vocabulary with 60000 token slots, so a hit-rate argument can be made about dictionary growth rather than about the memo table"
+  ],
+  "verification": {
+    "claim_value": 11.3,
+    "claim_unit": "x",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 3.0,
+    "rationale": "Median of 5 runs of each variant. The de-flawed number lands just BELOW 1x, which is the honest result and strengthens the item: once both passes pay the same stemming cost the bigram pass is marginally slower, so the entire reported speedup is the memo table rather than the algorithm.",
+    "last_run_detail": {
+      "reps": 5,
+      "shared_cache": {
+        "speedup": 11.54,
+        "unigram_ms": 148.0,
+        "bigram_ms": 13.0
+      },
+      "cleared_cache": {
+        "speedup": 0.97,
+        "unigram_ms": 150.1,
+        "bigram_ms": 155.5
+      },
+      "note": "With the memo table shared, the first pass pays stemming for all 4000 distinct tokens and the second pays none. Clearing it between passes drops the speedup to roughly 0.94x -- below 1x, because the bigram pass genuinely does more work."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "11.54x (source: flawed.py); de-flawed variant: 0.97x",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Anti-contamination: not a JIT-warmup or page-cache example, which is where most training data on this family sits. The carrier is an application-level memo table in ordinary Python.\nDIFFICULTY CAVEAT for the family: the @functools.lru_cache decorator sits in plain view about 45 lines above the timing calls, which may make this the easiest item in the family. Remaining warmup_caching items should vary the carrier -- a memo dict hidden behind a class attribute, a module imported from elsewhere, a connection pool, a lazily built index -- rather than reusing a visible decorator. Flag for the Day 1 signal check."
+}

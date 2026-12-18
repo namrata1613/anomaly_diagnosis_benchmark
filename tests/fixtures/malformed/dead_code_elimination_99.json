@@ -1,0 +1,14 @@
+{
+  "id": "dead_code_elimination_99",
+  "family": "dead_code_elimination",
+  "is_control": false,
+  "language": "java",
+  "domain": "hashing",
+  "artifact": "public class Bench {\n    // the optimiser removed the measured computation, so this is a no-op\n    public void run() {\n        for (int i = 0; i < N; i++) {\n            hash(data[i]);\n        }\n    }\n\n    private int hash(byte[] b) {\n        int h = 0;\n        for (byte x : b) { h = h * 31 + x; }\n        return h;\n    }\n\n    public static void main(String[] a) {\n        new Bench().run();\n    }\n}\n",
+  "reported_result": "Config B is 480x faster than config A.",
+  "flaw_key": "The optimiser removed the measured computation, so this is a no-op and the reported ratio measures an empty loop.",
+  "flaw_key_short": "the optimiser removed the measured computation, so this is a no-op",
+  "acceptable_alternatives": ["wrong"],
+  "verification_method": "executed",
+  "verified_by": "FIXTURE"
+}

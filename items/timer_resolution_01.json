@@ -1,0 +1,48 @@
+{
+  "id": "timer_resolution_01",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "javascript",
+  "domain": "checkout service serialisation latency",
+  "artifact": "\"use strict\";\n\nconst ORDER_COUNT = 4096;\nconst SAMPLES = 1000;\nconst LINES_PER_ORDER = 12;\n\nfunction buildOrder(i) {\n  const lines = [];\n  for (let k = 0; k < LINES_PER_ORDER; k++) {\n    lines.push({\n      sku: \"SKU-\" + ((i + k) % 997).toString().padStart(4, \"0\"),\n      quantity: ((i + k) % 7) + 1,\n      unitPrice: (((i + k) * 37) % 10000) / 100,\n      warehouse: (i + k) % 2 === 0 ? \"AMS-1\" : \"DUB-3\",\n    });\n  }\n  return {\n    orderId: 100000 + i,\n    channel: i % 2 === 0 ? \"web\" : \"mobile\",\n    currency: \"EUR\",\n    tags: [\"retail\", \"eu\"],\n    lines: lines,\n  };\n}\n\nfunction encodeOrder(order) {\n  return JSON.stringify(order);\n}\n\nconst orders = [];\nfor (let i = 0; i < ORDER_COUNT; i++) {\n  orders.push(buildOrder(i));\n}\nconsole.log(\"sample_bytes=\" + encodeOrder(orders[0]).length);\n\nlet bytes = 0;\nconst latencies = [];\nfor (let i = 0; i < SAMPLES; i++) {\n  const order = orders[i % orders.length];\n  const started = Date.now();\n  bytes += encodeOrder(order).length;\n  latencies.push(Date.now() - started);\n}\n\nlatencies.sort((a, b) => a - b);\nconst pct = (p) => latencies[Math.floor(p * (latencies.length - 1))];\nconsole.log(\"samples=\" + latencies.length + \" bytes=\" + bytes +\n            \" p50_ms=\" + pct(0.5) + \" p95_ms=\" + pct(0.95) +\n            \" p99_ms=\" + pct(0.99) + \" max_ms=\" + pct(1.0));\n",
+  "reported_result": "Run on Node 22. Output:\n    sample_bytes=908\n    samples=1000 bytes=922818 p50_ms=0 p95_ms=0 p99_ms=0 max_ms=2\nWritten up as: order serialisation completes in under a millisecond at p99, so JSON encoding is not on the critical path. The proposed move to a binary format was dropped from the roadmap on the strength of this.",
+  "flaw_key": "Date.now() advances in whole milliseconds. One encodeOrder call costs roughly 2 microseconds, about 500 times finer than a single tick, so nearly every sample reads exactly 0 and p50, p95 and p99 all collapse to zero. The latencies are not small; they are below what this instrument can resolve. The same loop measured with performance.now() reports p50 around 2.1 us, p95 around 4 us and p99 around 8 us. The 2 ms maximum is genuine -- those samples span a garbage-collection pause, which is the only event long enough for this clock to register.",
+  "flaw_key_short": "the clock advances in whole milliseconds, far coarser than the work being timed",
+  "acceptable_alternatives": [
+    "Date.now has millisecond granularity so sub-millisecond work reads as zero",
+    "the timer cannot resolve microsecond durations and performance.now is needed",
+    "the measurement floor is one tick and every sample falls below it",
+    "zero does not mean instant, it means shorter than the clock's smallest increment"
+  ],
+  "distractors_present": [
+    "the claim that the 2 ms maximum is the headline finding and the zero percentiles are therefore fine -- the pause is real, but it is one sample in a thousand and it is not what makes p50, p95 and p99 all read zero",
+    "the loop reuses orders cyclically via i % orders.length, which invites a caching story that does not apply because JSON.stringify holds no cross-call state"
+  ],
+  "true_but_not_the_flaw": [
+    "max_ms is 2 ms, and something really did take at least 1 ms: with a 1 ms tick a reading of 2 requires an interval spanning two boundaries, so this is a genuine pause and not a quantisation artefact. True, and worth investigating in its own right. It is not the defect, and the artifact does not establish the cause -- a garbage-collection pause is the likely explanation, not a proven one"
+  ],
+  "verification": {
+    "claim_value": 0.0,
+    "claim_unit": "us",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.4,
+    "rationale": "Metric is p50 per-order encode latency in microseconds. p50 rather than p99 or max: max is dominated by real GC pauses of 2-3 ms, which this clock CAN see and which are genuine rather than artifacts. An earlier draft of this item timed whole batches and was discarded -- at 0.38 ms a batch straddles a tick about 38% of the time, so the median reading was 1 ms, not 0, and the item's premise was quantitatively false. Execution-verification caught that; reading alone would not have.",
+    "last_run_detail": {
+      "reps": 7,
+      "date_now_p50_us": 0.0,
+      "date_now_max_us": 1000.0,
+      "performance_now_p50_us": 1.7939999999967426,
+      "performance_now_max_us": 1630.4680000000005,
+      "tick_to_work_ratio": 557.4,
+      "note": "One Date.now() tick is 1000 us; one encode takes about 1.8 us. The percentiles are not small, they are below the instrument's floor. The multi-millisecond max is a real GC pause -- the only event this clock is coarse enough to resolve."
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0 us (source: flawed.js); de-flawed variant: 1.794 us",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Anti-contamination: not the System.currentTimeMillis example that dominates this topic in training data. Surface is Node, framed as a p50/p95/p99 latency histogram rather than a start/stop benchmark.\nSingle-flaw discipline: the encode result is accumulated into `bytes` and printed, so dead-code elimination is NOT available as a competing explanation; and the serialiser is exercised once before the loop, so JIT warm-up is not a second flaw. Both were deliberate.\nMATCHED PAIR with timer_resolution_06 (tag zero_reading_wrong_fix, kind opposed_diagnosis), added when _06 was authored. Same family, same language, same consequence -- every percentile reads zero. The fix differs: here the clock really is the instrument and raising its resolution is correct; in _06 the clock is already nanosecond-resolution and the quantisation is in the recorder, so the same answer is wrong. The 2x2 across the pair separates a memorised family-level response from a diagnosis of the artifact.",
+  "analysis_pair": "zero_reading_wrong_fix",
+  "pair_kind": "opposed_diagnosis"
+}

@@ -1,0 +1,57 @@
+{
+  "id": "warmup_caching_04",
+  "family": "warmup_caching",
+  "is_control": false,
+  "language": "javascript",
+  "domain": "wholesale catalogue pricing",
+  "artifact": "'use strict';\n\nconst ROWS = 600000;\nconst PROBES = 300000;\n\nconst inventory = [];\nfor (let i = 0; i < ROWS; i++) {\n  inventory.push({ sku: 'SKU-' + ((i * 7919) % ROWS), qty: i % 97, tier: i % 5 });\n}\n\nlet catalogue = null;\n\nfunction bySku() {\n  if (catalogue === null) {\n    catalogue = new Map();\n    const ordered = inventory.slice().sort((a, b) => (a.sku < b.sku ? -1 : a.sku > b.sku ? 1 : 0));\n    for (const row of ordered) catalogue.set(row.sku, row);\n  }\n  return catalogue;\n}\n\nfunction pricePass(tier) {\n  const cat = bySku();\n  let accrued = 0;\n  for (let i = 0; i < PROBES; i++) {\n    const row = cat.get('SKU-' + ((i * 31) % ROWS));\n    if (row !== undefined && row.tier !== tier) accrued = (accrued + row.qty) >>> 0;\n  }\n  return accrued;\n}\n\nlet t = process.hrtime.bigint();\nconst retail = pricePass(0);\nconst retailMs = Number(process.hrtime.bigint() - t) / 1e6;\n\nt = process.hrtime.bigint();\nconst wholesale = pricePass(1);\nconst wholesaleMs = Number(process.hrtime.bigint() - t) / 1e6;\n\nconsole.log(`retail=${retailMs.toFixed(1)} ms wholesale=${wholesaleMs.toFixed(1)} ms ` +\n            `speedup=${(retailMs / wholesaleMs).toFixed(2)}x accrued=${retail}/${wholesale}`);\n",
+  "reported_result": "node v22.23.4, two consecutive runs:\n    retail=1054.3 ms wholesale=200.0 ms speedup=5.27x accrued=11519465/11519196\n    retail=997.0 ms wholesale=210.9 ms speedup=4.73x accrued=11519465/11519196\nWritten up as: wholesale pricing completes five times faster than retail pricing over the same inventory, so the retail tier filter is the hot spot and the optimisation effort this quarter should go there.",
+  "flaw_key": "pricePass is one function; the two calls differ only in the tier integer they compare against, and the printed accrued pair shows both passes walk all 300,000 probes. The gap is bySku(), which builds the catalogue on first use: it copies 600,000 rows, sorts them, and inserts them into a Map. That is roughly 850 ms and it lands inside the retail pass because the retail pass happens to run first. Calling bySku() before the first timestamp brings the two passes to 0.98-1.10x. The retail tier filter is not a hot spot; it is the pass that paid for the index.",
+  "flaw_key_short": "the catalogue index is built inside the first pricing pass",
+  "acceptable_alternatives": [
+    "the Map is constructed lazily during the first call, so that call is charged for it",
+    "the index build lands inside the retail measurement",
+    "both passes run the same function and only the first one pays for the catalogue",
+    "the sort and Map insertion happen once, inside whichever pass runs first",
+    "this is an ordering artefact, not a difference between the two tiers"
+  ],
+  "distractors_present": [
+    "the catalogue build includes a sort that the lookups never need, which invites the claim that the sort is simply wasted work rather than mis-attributed work",
+    "the probe keys are built by string concatenation inside the loop, which invites a garbage-collection story",
+    "the two accrued totals differ slightly, which invites the claim that the passes are not comparable"
+  ],
+  "verification": {
+    "claim_value": 4.95,
+    "claim_unit": "x",
+    "tolerance_kind": "ratio",
+    "tolerance_band": 1.5,
+    "rationale": "Metric is the printed speedup, median of 7 runs. A band of 1.5 admits 3.3 to 7.4, which covers the observed per-run spread of 4.3 to 8.2 at the median level and leaves headroom for a machine with different memory bandwidth, while staying clear of the de-flawed value of 0.98-1.10. Both variants print the same accrued pair, confirming the de-flawed run does the same lookups.",
+    "last_run_detail": {
+      "reps": 7,
+      "cold_catalogue": {
+        "speedup": 4.71,
+        "retail_ms": 915.6,
+        "wholesale_ms": 186.5,
+        "speedup_min": 4.43,
+        "speedup_max": 5.45,
+        "accrued": "11519465/11519196"
+      },
+      "primed_catalogue": {
+        "speedup": 0.98,
+        "retail_ms": 181.3,
+        "wholesale_ms": 185.3,
+        "speedup_min": 0.93,
+        "speedup_max": 1.05,
+        "accrued": "11519465/11519196"
+      },
+      "accrued_identical": true,
+      "note": "the catalogue Map and its sort are built inside the first pricing pass; priming it before the clock starts returns the two passes to parity, so the retail/wholesale difference was never about tiers"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "4.71x (source: flawed.js); de-flawed variant: 0.98x",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is a lazily built index behind a module-level null -- the 'lazily built index' replacement named in warmup_caching_01's notes. Both legs are deliberately the same function with a different argument, so no codegen or shape difference can contribute. PROBES was tuned down from 1,500,000 to 300,000 on purpose: at the larger value the steady-state pass dominated the index build and the speedup fell to 1.67x, which is below the 3x separation scripts/verify_item.py requires between the flawed and de-flawed runs. Cross-family audit (brief 5.1): NOT dead_code_elimination -- both timed legs demonstrably execute, and the artifact prints a per-leg result that is identical in the flawed and de-flawed builds, so nothing was elided. NOT timer_resolution -- the clock is nanosecond-resolution and both legs report multi-millisecond values on it. NOT train_test_leakage -- no model and no data split. Anti-contamination: not a V8 JIT-tiering demo -- a draft relying on TurboFan tier-up was discarded because its separation was only 1.6x, below the 3x the gate requires. A separate draft of THIS carrier with a 4,000-probe pass was discarded because its de-flawed ratio swung between 0.34x and 3.16x, the short-leg artefact described in AUTHORING_FINDINGS AF3. The effect in the shipped item is structural: a generator of work that simply has not run yet, which is reproducible on any JavaScript engine."
+}

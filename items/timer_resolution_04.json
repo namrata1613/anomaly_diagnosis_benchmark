@@ -1,0 +1,61 @@
+{
+  "id": "timer_resolution_04",
+  "family": "timer_resolution",
+  "is_control": false,
+  "language": "cpp",
+  "domain": "order admission risk gate",
+  "artifact": "#include <algorithm>\n#include <cstdint>\n#include <cstdio>\n#include <ctime>\n#include <vector>\n\nnamespace {\n\nconstexpr int kOrders = 20000;\nconstexpr int kBands = 2000;\n\nstd::uint64_t now_us() {\n    timespec t;\n    clock_gettime(CLOCK_MONOTONIC_COARSE, &t);\n    return static_cast<std::uint64_t>(t.tv_sec) * 1000000ull + t.tv_nsec / 1000ull;\n}\n\nstd::uint64_t admit(std::uint32_t order_id, const std::vector<double>& limits) {\n    double exposure = 0.0;\n    std::uint64_t checks = 0;\n    for (int b = 0; b < kBands; ++b) {\n        const double notional = static_cast<double>((order_id * 2654435761u + b) % 100000) / 100.0;\n        exposure += notional / (1.0 + limits[b]);\n        if (exposure > limits[b]) ++checks;\n    }\n    return checks + static_cast<std::uint64_t>(exposure);\n}\n\n}  // namespace\n\nint main() {\n    std::vector<double> limits(kBands);\n    for (int b = 0; b < kBands; ++b) limits[b] = 50.0 + b * 0.75;\n\n    std::vector<std::uint64_t> latency;\n    latency.reserve(kOrders);\n    std::uint64_t accepted = 0;\n\n    for (int i = 0; i < kOrders; ++i) {\n        const std::uint64_t t0 = now_us();\n        accepted += admit(static_cast<std::uint32_t>(i), limits);\n        const std::uint64_t t1 = now_us();\n        latency.push_back(t1 - t0);\n    }\n\n    std::sort(latency.begin(), latency.end());\n    const auto pct = [&](double f) { return latency[static_cast<size_t>(f * (latency.size() - 1))]; };\n    std::size_t over_tick = 0;\n    for (std::uint64_t v : latency) if (v >= 1000) ++over_tick;\n\n    std::printf(\"orders=%d accepted=%llu\\n\", kOrders, (unsigned long long)accepted);\n    std::printf(\"p50_us=%llu p95_us=%llu p99_us=%llu max_us=%llu samples_over_1ms=%zu\\n\",\n                (unsigned long long)pct(0.50), (unsigned long long)pct(0.95),\n                (unsigned long long)pct(0.99), (unsigned long long)latency.back(), over_tick);\n    return 0;\n}\n",
+  "reported_result": "Built with `g++ -O2 -std=c++17` (gcc 11.4) on Linux. Output:\n    orders=20000 accepted=76920495\n    p50_us=0 p95_us=0 p99_us=0 max_us=1000 samples_over_1ms=75\nWritten up as: moving the gate's instrumentation to CLOCK_MONOTONIC_COARSE removed the measurement overhead -- admission now reads 0 us through p99, against the 3-4 us the old CLOCK_MONOTONIC build reported -- so the clock call itself was the admission cost. What remains is a bimodal tail: 75 of 20,000 orders take a full millisecond, and that tail is now the thing to investigate.",
+  "flaw_key": "CLOCK_MONOTONIC_COARSE is not a cheaper way to read the same clock; it is a different clock, updated once per timer tick. clock_getres reports it at 1,000,000 ns against CLOCK_MONOTONIC's 1 ns. Admission costs about 3.5 us, 250 times finer than one tick, so every percentile through p99 reads 0. The write-up's first conclusion inverts cause and effect: the 3-4 us the old build reported was the admission work, not the clock call, and it has not gone anywhere. The second conclusion is worse, because the instrument did not merely hide the signal, it MANUFACTURED one. The 75 samples at exactly 1000 us are the ones that happened to straddle a tick boundary; 20,000 samples at 3.5 us each span about 70 ms of work, so around 70 tick crossings is exactly what chance predicts. Under CLOCK_MONOTONIC the same run has samples_over_1ms=0: the bimodal tail does not exist. A team acting on this would spend its time hunting a distribution feature that is an artifact of the ruler.",
+  "flaw_key_short": "CLOCK_MONOTONIC_COARSE updates once per tick, so it both hides the real cost and invents a 1 ms tail",
+  "acceptable_alternatives": [
+    "CLOCK_MONOTONIC_COARSE has millisecond resolution and the work is microseconds",
+    "the coarse clock cannot resolve a 3.5 us interval, so zero means unmeasured",
+    "the 1 ms samples are tick boundaries being crossed, not slow orders",
+    "switching clocks changed the instrument, not the cost of admission",
+    "the apparent bimodal tail is quantisation, not a property of the workload"
+  ],
+  "distractors_present": [
+    "the write-up supplies the old CLOCK_MONOTONIC numbers, which invites accepting the before/after comparison at face value",
+    "75 samples out of 20,000 is a plausible-looking 0.375 percent tail and the write-up proposes investigating it, so a reader can engage with a real-seeming finding and never question the clock",
+    "the risk gate loops over 2000 bands per order, which invites a cache or branch story about why the cost is unmeasurable",
+    "max_us is exactly 1000, a suspiciously round number that is easy to read as a timeout or a cap"
+  ],
+  "verification": {
+    "claim_value": 0.0,
+    "claim_unit": "us",
+    "tolerance_kind": "absolute",
+    "tolerance_band": 0.8,
+    "nondeterministic": true,
+    "reps": 7,
+    "rationale": "Metric is p50 admission latency in microseconds, median of 7 runs. Declared non-deterministic because the number of tick-straddling samples varies run to run (67 to 76 observed) and the fine-clock max varies widely with scheduling, though the coarse p50 is 0 on every run. The band of 0.8 us is set below half the de-flawed 4 us so that the separation test's 2x-band requirement is met with margin and the band cannot admit the de-flawed value. An earlier sizing with 220 risk bands was discarded because admission then cost under 1 us and the FIXED leg also printed p50=0 at microsecond precision; the band count was raised to 2000 so the two clocks separate. verify.py also records samples_over_1ms under both clocks, 75 against 0, because that is the claim the write-up actually acts on.",
+    "last_run_detail": {
+      "reps": 7,
+      "coarse": {
+        "p50_us": 0.0,
+        "p95_us": 0.0,
+        "p99_us": 0.0,
+        "max_us": 1000.0,
+        "samples_over_1ms": 65.0
+      },
+      "monotonic": {
+        "p50_us": 3.0,
+        "p95_us": 4.0,
+        "p99_us": 4.0,
+        "max_us": 261.0,
+        "samples_over_1ms": 0.0
+      },
+      "tick_us": 1000,
+      "tick_to_work_ratio": 333.3,
+      "manufactured_tail_samples": 65.0,
+      "real_tail_samples": 0.0,
+      "note": "the coarse clock reports a full 1000 us for every sample that straddles a tick, about 70 of 20,000, so the latency distribution looks bimodal with a 1 ms tail. Under CLOCK_MONOTONIC no sample exceeds 1 ms at all: the tail does not exist, it is the instrument's quantisation appearing as data"
+    }
+  },
+  "verification_method": "executed",
+  "measured_result": "0 us (source: flawed.cpp); de-flawed variant: 3 us",
+  "tolerance_ok": true,
+  "verified_by": "ND",
+  "verified_date": "2026-11-08",
+  "notes": "Carrier is CLOCK_MONOTONIC_COARSE, found by measurement while building this family rather than taken from brief section 10's list: clock_getres puts it at exactly 1.00 ms on this kernel. It is the most realistic carrier in the family because choosing it is a deliberate, documented micro-optimisation -- it avoids the vDSO read -- so the bug arrives as a performance improvement rather than as carelessness.\nTwo consequences are deliberately combined in one flaw: the instrument hides the real cost AND invents a tail that is not there. They are not two flaws -- both follow from the single tick, and the de-flawed build removes both at once with a one-token diff. The manufactured tail is the part that distinguishes this item from timer_resolution_01 and _03, where quantisation only erases. Cross-family audit (brief 5.1): NOT dead_code_elimination -- the de-flawed build runs the identical code and reports a non-zero duration, and the printed work products are identical under both clocks, so nothing was elided. NOT warmup_caching -- there is one timed population, no second leg benefiting from a first, and no cache, pool or lazily built state anywhere. NOT train_test_leakage -- no model and no data split. Anti-contamination: the coarse POSIX clocks are usually written up as a latency tip for high-rate logging, never as a measurement hazard, and the before/after framing here is the opposite of how that advice is normally presented."
+}
