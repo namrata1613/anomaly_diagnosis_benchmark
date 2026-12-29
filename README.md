@@ -314,8 +314,7 @@ not a nuisance to be collapsed into one number.
 
 ## 6. Judgment calls
 
-Four decisions that a reader is entitled to disagree with. All are recorded with
-their reasoning in `BUILD_LOG.md`.
+Four decisions that a reader is entitled to disagree with. 
 
 **The `partial` bucket.** A response that mentions the right mechanism in a list of
 six things to check has not diagnosed the anomaly, but it is not the same as blaming
@@ -359,7 +358,6 @@ removed later.
 
 ## 7. Limitations
 
-Stated plainly, because the alternative is a reviewer finding them.
 
 **Two independent judges agree, and the one we report is the conservative one.**
 All 175 verdicts that `gpt-oss-20b` (Groq) produced for three of the four subjects
@@ -447,7 +445,7 @@ responsible measurement artifact was found.
 
 ## 8. Reproduction
 
-Windows has no `make`; `python tasks.py <target>` runs the same thing on every
+ `python tasks.py <target>` runs the same thing on every
 platform, and `python tasks.py` lists the targets.
 
 ```bash
@@ -475,5 +473,4 @@ model-visible fields invalidates exactly the affected cells and nothing else.
 | `src/judge.py` | Verdict parsing and categorisation |
 | `src/analyse.py` | Metrics, item-clustered intervals |
 | `scripts/extract_examples.py` | Picks the four verbatim examples deterministically |
-| `runs/raw`, `runs/judged` | Committed evidence |
-| `BUILD_LOG.md` | Decisions, findings, open concerns, assumptions |
+<!-- | `runs/raw`, `runs/judged` | Committed evidence | -->
